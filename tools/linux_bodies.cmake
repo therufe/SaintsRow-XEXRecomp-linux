@@ -1,0 +1,21 @@
+# linux_bodies.cmake: the runtime build's executable answers every recompiled function's name with a weak dispatcher,
+# so the game code library's calls without an override reach its own body through PPCBodies.
+# -DHOST=<generated host_bodies.cpp> -DOUT=<linux_bodies.cpp>
+if(NOT HOST OR NOT OUT)
+    message(FATAL_ERROR "linux_bodies.cmake needs -DHOST and -DOUT")
+endif()
+file(STRINGS "${HOST}" lines REGEX "__imp__sub_")
+set(text "#include \"cpu/dispatch.h\"\n\n// generated from host_bodies.cpp: one weak dispatcher per function\n")
+set(count 0)
+foreach(line IN LISTS lines)
+    if(line MATCHES "__imp__(sub_[0-9A-Fa-f]+)")
+        set(name ${CMAKE_MATCH_1})
+        if(line MATCHES "dispatch::Body\\(([0-9]+)\\)")
+            set(index ${CMAKE_MATCH_1})
+            string(APPEND text "extern \"C\" __attribute__((weak, noinline)) void ${name}(PPCContext& __restrict ctx, uint8_t* base) { dispatch::Body(${index})(ctx, base); }\n")
+            math(EXPR count "${count} + 1")
+        endif()
+    endif()
+endforeach()
+file(WRITE "${OUT}" "${text}")
+message(STATUS "linux_bodies: ${count} dispatchers")

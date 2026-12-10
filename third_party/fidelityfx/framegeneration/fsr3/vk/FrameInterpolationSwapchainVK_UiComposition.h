@@ -22,7 +22,7 @@
 
 #pragma once
 
-#include "..\..\..\backend\vk\ffx_vk.h"
+#include "../../../backend/vk/ffx_vk.h"
 #include "..\..\include\ffx_framegeneration.h"
 
 VkAccessFlags        getVKAccessFlagsFromResourceState(FfxApiResourceState state);

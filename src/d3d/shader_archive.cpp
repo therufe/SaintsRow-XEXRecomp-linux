@@ -19,7 +19,7 @@ constexpr const char* kShaderArchive = "game:\\packfiles\\shaders.vpp_xbox2";
 uint32_t Be32(const std::vector<uint8_t>& b, size_t at) {
     uint32_t v;
     std::memcpy(&v, &b[at], 4);
-    return _byteswap_ulong(v);
+    return __builtin_bswap32(v);
 }
 
 // the packfile's containers, found by their magic: low byte 0 pixel, 1 vertex; read as d3d9's ReadContainer reads one

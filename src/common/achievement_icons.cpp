@@ -8,22 +8,27 @@
 #include <mutex>
 #include <vector>
 
-#ifndef WIN32_LEAN_AND_MEAN
-#define WIN32_LEAN_AND_MEAN
-#endif
 #ifndef NOMINMAX
 #define NOMINMAX
+#endif
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
 #include <wincodec.h>
 #include <wrl/client.h>
+using Microsoft::WRL::ComPtr;
+#else
+#include <windows.h>
+#include "linux/image.h"
+#endif
 
 #include "kernel/memory.h"
 #include "xam/xam.h"
 #include "xdk/hle.h"
 
 using namespace kernel;
-using Microsoft::WRL::ComPtr;
 
 namespace {
 
@@ -58,6 +63,7 @@ std::vector<uint32_t> g_entries;  // by index past kFirstIndex
 std::map<uint32_t, int32_t> g_indices;  // SPA picture to index, -1 when it could not be made
 
 bool Decode(const std::vector<uint8_t>& png, std::vector<uint8_t>& bgra, UINT& w, UINT& h) {
+#ifdef _WIN32
     static const HRESULT com = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
     (void)com;
     ComPtr<IWICImagingFactory> wic;
@@ -80,6 +86,13 @@ bool Decode(const std::vector<uint8_t>& png, std::vector<uint8_t>& bgra, UINT& w
     if (FAILED(hr)) return false;
     bgra.resize(size_t(w) * h * 4);
     return SUCCEEDED(converter->CopyPixels(nullptr, w * 4, UINT(bgra.size()), bgra.data()));
+#else
+    int width = 0, height = 0;
+    if (png.empty() || !linuximage::LoadMemory(png.data(), png.size(), bgra, width, height)) return false;
+    w = UINT(width);
+    h = UINT(height);
+    return true;
+#endif
 }
 
 // the texels as R, G, B, A bytes in rows of pitch texels; the texture table entry, 0 on failure

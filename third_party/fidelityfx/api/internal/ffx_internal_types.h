@@ -79,7 +79,12 @@
 #define FFX_API __declspec(dllexport)
 #endif // #if defined (FFX_GCC)
 
+#if defined(_WIN32)
 #define FFX_SDK_DEFAULT_CONTEXT_SIZE (1024 * 128)
+#else
+// wchar_t is 4 bytes here, so the private contexts are larger than the 512 KB the Windows build reserves
+#define FFX_SDK_DEFAULT_CONTEXT_SIZE (1024 * 256)
+#endif
 
 /// Maximum supported number of simultaneously bound SRVs.
 ///

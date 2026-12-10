@@ -1368,8 +1368,14 @@ void ToggleMenu() {
 
 void DrawUi(double) {
     ImGuiIO& io = ImGui::GetIO();
+#ifdef _WIN32
     if (MenuOpen()) io.ConfigFlags &= ~ImGuiConfigFlags_NoMouseCursorChange;
     else io.ConfigFlags |= ImGuiConfigFlags_NoMouseCursorChange;
+#else
+    // the render thread draws the panel and SDL's cursor calls block off the main thread on Wayland; the game's
+    // own cursor logic (mouse.cpp) owns the pointer, as it does on Windows
+    io.ConfigFlags |= ImGuiConfigFlags_NoMouseCursorChange;
+#endif
     io.KeyRepeatRate = 0.1f;  // held arrows step ten times a second, ImGui's twenty is too fast for settings
     io.FontGlobalScale = std::max(1.0f, io.DisplaySize.y / 720.0f);
     if (MenuOpen()) {

@@ -17,7 +17,9 @@
 
 namespace gpu {
 
+#ifdef _WIN32
 using Microsoft::WRL::ComPtr;
+#endif
 
 namespace {
 
@@ -79,6 +81,7 @@ const ShadowHooks g_shadow_hooks;
 
 }  // namespace
 
+#ifdef _WIN32
 bool FindOutput(IDXGIFactory4* factory, HMONITOR mon, DXGI_OUTPUT_DESC1& desc) {
     ComPtr<IDXGIAdapter1> adapter;
     for (UINT a = 0; factory->EnumAdapters1(a, &adapter) != DXGI_ERROR_NOT_FOUND; a++) {
@@ -124,6 +127,10 @@ float SdrWhiteNits(HMONITOR mon) {
     }
     return kDefaultPaperNits;
 }
+#else
+bool FindOutput(IDXGIFactory4*, HMONITOR, DXGI_OUTPUT_DESC1&) { return false; }
+float SdrWhiteNits(HMONITOR) { return kDefaultPaperNits; }
+#endif
 
 std::array<float, 9> ColourBlindMatrix(uint32_t mode) {
     const float* sim = kColourBlindSimulate[mode - 1];

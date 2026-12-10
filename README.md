@@ -16,7 +16,7 @@ This port was created using the [Xbox 360 XEX Recomp](https://github.com/TGP482/
 
 - The USA demo is supported too: put the demo disc's files inside the `demo` folder. 
 - Put your own songs in the `music` folder to play them from the in game MP3 player. Each folder inside it is a playlist.
-- Put mods in the `mods` folder, each in its own folder. Loose files such as `.xtbl`, `.peg` or `.lua` are supported too, so they don't need to be packed into VPPs.
+- Put mods in the `mods` folder, each in its own folder.
 
 ## Features
 
@@ -96,6 +96,8 @@ As the host, you must port forward the following ports on your router so other p
 ### Minimum
 - **OS**
   - Windows 10 64-bit
+  - Linux with Vulkan 1.3 (native build; X11 or Wayland)
+  - For a Linux release that builds the game code at first start: a C++ compiler (`clang++` or `g++`)
 - **CPU** with support for SSE4.2 and POPCNT
   - Intel Nehalem (Intel Core 1st Generation)
   - AMD Bulldozer (AMD FX series)
@@ -107,10 +109,10 @@ As the host, you must port forward the following ports on your router so other p
 ## Building
 
 ### 1. Clone the Repository
-Clone this repository using [Git](https://git-scm.com/).
+Clone this repository.
 
 ### 2. Add the Required Game Files
-Place your extracted game data files in the `assets` folder. `default.xex` must be there, with the game's folders beside it.
+Place your ISO or extract it in the `assets` folder.
 
 ### 3. Install Dependencies
 Install Visual Studio 2022 with **Desktop development with C++**, **C++ Clang tools for Windows** and **C++ CMake tools for Windows** (`build.bat` offers to add the last two).
@@ -118,6 +120,84 @@ Install Visual Studio 2022 with **Desktop development with C++**, **C++ Clang to
 ### 4. Build the Project
 Run `build.bat`. The first build recompiles the game and takes a while. The exe is written to `out\build\release`.
 
+### Building on Linux
+
+The Windows executable can be cross-compiled with Clang and LLD, using the MSVC CRT and Windows SDK that
+[xwin](https://github.com/Jake-Shadle/xwin) downloads. The build needs `clang`, `lld` (`lld-link`), `cmake`, `ninja` and
+`wine`: the recompiler is a Windows executable and runs through Wine during the build, as it does on Windows.
+
+1. Clone the repository and add the game files to `assets` as in the Windows steps above.
+2. Prepare the toolchain once. This unpacks the MSVC CRT and Windows SDK into `~/.cache/xwin` (about 1 GB), installs
+   LLVM's `lld` if it is missing, and writes the compiler wrappers to `out/toolchain/bin`:
+   ```
+   tools/setup-windows-cross.sh
+   ```
+3. Configure and build:
+   ```
+   cmake --preset windows-cross
+   cmake --build out/build/windows-cross
+   ```
+   The exe is written to `out/build/windows-cross/SaintsRow.exe`.
+
+The recompiled game code is compiled with the same Clang that the build uses. A normal build recompiles it into
+`SaintsRow.dll` beside the exe, so the exe runs as on Windows. Only a release without the DLL builds its code on the
+first start: that path runs `compiler\clang.exe`, which a cross build fills with the Linux wrappers, so replace
+`compiler\clang.exe` and `compiler\lld-link.exe` with Windows builds of Clang and LLD before running such a build
+under Wine.
+
+### Native Linux build
+
+The game also builds and runs as a native Linux executable: SDL3 for the window, input and audio, the native Vulkan
+renderer, and the recompiled game code linked straight into the executable (no DLL, no Wine). Install `clang`, `lld`,
+`cmake`, `ninja`, SDL3, the Vulkan loader and headers, and FFmpeg's development libraries (`libavcodec`,
+`libavutil`, `libavformat`, `libswresample`), then:
+
+```
+cmake --preset linux
+cmake --build out/build/linux
+out/build/linux/SaintsRow
+```
+
+The first configure downloads toml++, Dear ImGui, Vulkan-Headers and DXC's Linux release into `out/build/linux`.
+Shaders are compiled with `libdxcompiler.so` and cached in `cache/shaders_spirv_linux.bin` beside the executable, so
+only the first start compiles them. The game finds `assets/` beside the executable or in a folder above the build
+output, as on Windows.
+
+#### Release build: the game code is built at the player's first start
+
+As on Windows, a release can carry no recompiled game code. Configure with the runtime preset instead:
+
+```
+cmake --preset linux-runtime
+cmake --build out/build/linux-runtime
+```
+
+`SaintsRow` then ships beside a `compiler` folder holding `xex_recomp`, the configs, the XDK layouts and the headers
+the generated code includes. On the first start it translates the player's XEX with `xex_recomp` and compiles the
+result into `SaintsRow.so` beside the executable with the first of `CXX`, the compiler that built this binary,
+`clang++` or `g++` (about a minute on a desktop CPU), then `dispatch::Load` loads it. Later starts reuse the library
+until the XEX, config or title update changes. The same `dispatch` path exposes the executable's overrides to the
+library, so hooks and recomp annotations behave as with the development build.
+
+A release folder therefore needs `SaintsRow`, `compiler/`, `FSR/`, `libdxcompiler.so`, `libdxil.so`, the game files
+under `assets/`, the SDL3, FFmpeg and Vulkan runtime libraries, and a C++ compiler on the player's PC. The first
+start shows a progress window with the translation, compile and link stages; closing it cancels.
+
+The Linux build have almost all features like windows build:
+
+- Only the Vulkan renderer.
+- FSR 3.1 upscaling and frame generation run on the FidelityFX Vulkan backend, along with SMAA, TAA, motion blur, draw distance, shadows, volumetric clouds and RTAO (hardware ray traced ambient occlusion, which falls back to GTAO where the driver lacks ray queries).
+- HDR not tested
+
+- - output follows SDL's window HDR state: where the display and compositor offer HDR, the swap chain is HDR10; otherwise the output stays SDR. Fullscreen picks the display's closest mode to the chosen resolution; SDL lists no modes of its own, so the RESOLUTION row offers the common resolutions the desktop can hold.
+
+
 ## Credits
 
 - AMD FSR 3, built from the open source [AMD FSR SDK](https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK) under the MIT license. AMD, FSR and FidelityFX are trademarks of Advanced Micro Devices, Inc.
+
+The Linux build bundles:
+- [stb](https://github.com/nothings/stb) (public domain) for PNG/JPEG images
+- [bcdec](https://github.com/iOrange/bcdec) (MIT) to decode BC textures when they are dumped as PNG
+- the XAudio2 reverb DSP from [FAudio](https://github.com/FNA-XNA/FAudio) (zlib)
+- and the AMD FidelityFX SDK's Vulkan backend.

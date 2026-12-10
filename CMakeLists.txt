@@ -1,7 +1,11 @@
 # Saints Row (Xbox 360), statically recompiled
 
 cmake_minimum_required(VERSION 3.25)
-project(saintsrow LANGUAGES C CXX RC)
+if(WIN32)
+    project(saintsrow LANGUAGES C CXX RC)
+else()
+    project(saintsrow LANGUAGES C CXX)
+endif()
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -18,6 +22,11 @@ else()
     FetchContent_Declare(xex_sdk GIT_REPOSITORY https://github.com/TGP482/Xbox360XEX-Recomp.git GIT_TAG main)
     FetchContent_MakeAvailable(xex_sdk)
     set(SDK ${xex_sdk_SOURCE_DIR})
+endif()
+
+if(NOT WIN32)
+    include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/linux.cmake)
+    return()
 endif()
 include(${SDK}/cmake/XexRecomp.cmake)
 # src/d3d and src/xaudio replace the SDK's D3D HLE, renderers, shader translator and XAudio HLE

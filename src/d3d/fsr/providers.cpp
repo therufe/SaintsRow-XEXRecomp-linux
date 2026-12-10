@@ -16,7 +16,9 @@ std::span<ffxProvider* const> Providers() {
     static ffxProvider* const list[] = {
         &ffxProvider_FSR3Upscale::GetInstance(),
         &ffxProvider_Fsr3FrameGeneration::GetInstance(),
+#ifdef _WIN32
         &ffxProvider_Fsr3FrameGenerationSwapChain::GetInstance(),
+#endif
         fsr::vulkan::SwapChainProvider(),
     };
     return list;

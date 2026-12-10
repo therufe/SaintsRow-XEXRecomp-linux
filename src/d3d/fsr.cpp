@@ -1,15 +1,17 @@
 #include "d3d/fsr.h"
 
-#ifndef WIN32_LEAN_AND_MEAN
-#define WIN32_LEAN_AND_MEAN
-#endif
 #ifndef NOMINMAX
 #define NOMINMAX
+#endif
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
 
 #include <d3d12.h>
 #include <dxgi1_5.h>
+#endif
 
 #include <algorithm>
 #include <atomic>
@@ -19,11 +21,16 @@
 #include <filesystem>
 #include <utility>
 
+#ifdef _WIN32
 #include <api/include/dx12/ffx_api_dx12.h>
 #include <framegeneration/include/dx12/ffx_api_framegeneration_dx12.h>
+#endif
 #include <framegeneration/include/ffx_framegeneration.h>
 #include <upscalers/include/ffx_upscale.h>
 
+#include <api/internal/ffx_assert.h>
+
+#include "app/app.h"
 #include "core/log.h"
 #include "d3d/fsr/vulkan.h"
 #include "d3d/fsr_vulkan.h"
@@ -36,7 +43,9 @@ bool g_files = false;  // FSR\shaders is beside the exe
 bool g_renderer = false;  // Direct3D 12 or Vulkan is up, the renderers FSR runs on
 bool g_sr = false;
 bool g_fg = false;
+#ifdef _WIN32
 ID3D12Device* g_device = nullptr;
+#endif
 bool g_vulkan = false;  // the contexts are made on Vulkan's device
 
 ffxContext g_upscale = nullptr;
@@ -68,7 +77,12 @@ bool Available(uint64_t type) {
     ffxQueryDescGetVersions q{};
     q.header.type = FFX_API_QUERY_DESC_TYPE_GET_VERSIONS;
     q.createDescType = type;
-    q.device = g_vulkan ? vulkan::Device() : g_device;
+    q.device = g_vulkan ? vulkan::Device() :
+#ifdef _WIN32
+               g_device;
+#else
+               nullptr;
+#endif
     uint64_t count = 0;
     q.outputCount = &count;
     return ffxQuery(nullptr, &q.header) == FFX_API_RETURN_OK && count;
@@ -83,18 +97,28 @@ void LogVersion(ffxContext* ctx, const char* what) {
 // FSR's for a DXGI_FORMAT, on Vulkan a VkFormat
 uint32_t SurfaceFormat(uint32_t format) {
     if (g_vulkan) return vulkan::SurfaceFormat(format);
+#ifdef _WIN32
     return ffxApiGetSurfaceFormatDX12(DXGI_FORMAT(format));
+#else
+    return 0;
+#endif
 }
 
 // the backend a context is made on: Direct3D 12's device or Vulkan's
 struct Backend {
+#ifdef _WIN32
     ffxCreateBackendDX12Desc dx12{};
+#endif
 
     ffxApiHeader* Header() {
         if (g_vulkan) return vulkan::Backend();
+#ifdef _WIN32
         dx12.header.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_BACKEND_DX12;
         dx12.device = g_device;
         return &dx12.header;
+#else
+        return nullptr;
+#endif
     }
 };
 
@@ -126,6 +150,7 @@ bool EnsureUpscale(uint32_t w, uint32_t h) {
     }
     g_upscale_w = w;
     g_upscale_h = h;
+    LOGR("FSR: upscaler for %ux%u", w, h);
     LogVersion(&g_upscale, "upscaling");
     return true;
 }
@@ -174,15 +199,24 @@ bool EnsureGeneration(const Generation& g) {
 ffxReturnCode_t GenerateFrames(ffxDispatchDescFrameGeneration* params, void* ctx) {
     // the swap chain offers all its outputs, the setting picks how many
     params->numGeneratedFrames = std::min(params->numGeneratedFrames, g_frames.load());
+    static bool logged = false;
+    if (!logged) {
+        logged = true;
+        LOGR("FSR: frame generation ran, %u frames between presents", params->numGeneratedFrames);
+    }
     return ffxDispatch(static_cast<ffxContext*>(ctx), &params->header);
 }
 
 // uav: written by FSR, a storage image on Vulkan
 FfxApiResource Resource(const Image& i, uint32_t state, bool uav = false) {
     if (g_vulkan) return vulkan::Resource(i, state, uav);
+#ifdef _WIN32
     FfxApiResource r = ffxApiGetResourceDX12(i.res, state);
     if (i.format) r.description.format = ffxApiGetSurfaceFormatDX12(DXGI_FORMAT(i.format));
     return r;
+#else
+    return {};
+#endif
 }
 
 // the camera as FSR wants it; the title's projection is left handed with no far plane (82630868), and the host holds
@@ -207,12 +241,12 @@ Camera CameraOf(const Frame& f) {
 }  // namespace
 
 void Load() {
-    wchar_t exe[MAX_PATH] = {};
-    GetModuleFileNameW(nullptr, exe, MAX_PATH);
-    g_files = std::filesystem::is_directory(std::filesystem::path(exe).parent_path() / L"FSR" / L"shaders");
+    ffxAssertSetPrintingCallback([](const char* message) { LOGE("FSR assert: %s", message); });
+    g_files = std::filesystem::is_directory(app::ExeDir() / "FSR" / "shaders");
     if (!g_files) LOGR("FSR: no shaders in the FSR folder");
 }
 
+#ifdef _WIN32
 void SetDevice(ID3D12Device* dev) {
     g_renderer = true;
     if (!g_files) return;
@@ -222,6 +256,7 @@ void SetDevice(ID3D12Device* dev) {
     LOGR("FSR: upscaling %s, frame generation %s", g_sr ? "available" : "unavailable",
          g_fg ? "available" : "unavailable");
 }
+#endif
 
 void SetDevice(VkDevice_T* dev, VkPhysicalDevice_T* gpu, void* get_device_proc) {
     g_renderer = true;
@@ -243,7 +278,9 @@ void Shutdown() {
     Destroy(g_upscale);
     g_sr = false;
     g_fg = false;
+#ifdef _WIN32
     g_device = nullptr;
+#endif
     g_vulkan = false;
 }
 
@@ -308,9 +345,12 @@ bool UpscaleOn(void* cmd, const Frame& f) {
 
 }  // namespace
 
+#ifdef _WIN32
 bool Upscale(ID3D12GraphicsCommandList* cl, const Frame& f) { return UpscaleOn(cl, f); }
+#endif
 bool Upscale(VkCommandBuffer_T* cmd, const Frame& f) { return UpscaleOn(cmd, f); }
 
+#ifdef _WIN32
 bool CreateSwapChain(IDXGIFactory4* factory, ID3D12CommandQueue* queue, HWND__* hwnd, const DXGI_SWAP_CHAIN_DESC1& d,
                      IDXGISwapChain4** out) {
     if (!g_fg) return false;
@@ -334,6 +374,7 @@ bool CreateSwapChain(IDXGIFactory4* factory, ID3D12CommandQueue* queue, HWND__* 
     LogVersion(&g_swap, "frame generation swap chain");
     return true;
 }
+#endif
 
 namespace {
 
@@ -353,7 +394,9 @@ void EndGeneration(void* swap) {
 
 }  // namespace
 
+#ifdef _WIN32
 void DestroySwapChain(IDXGISwapChain4* swap) { EndGeneration(swap); }
+#endif
 
 bool CreateSwapChain(const VkSwapchainCreateInfoKHR& info, VulkanSwapChain& sc, VkSwapchainKHR& out) {
     if (!g_fg) return false;
@@ -425,7 +468,9 @@ void PrepareOn(void* cmd, const Frame& f) {
 
 }  // namespace
 
+#ifdef _WIN32
 void Prepare(ID3D12GraphicsCommandList* cl, const Frame& f) { PrepareOn(cl, f); }
+#endif
 void Prepare(VkCommandBuffer cmd, const Frame& f) { PrepareOn(cmd, f); }
 
 }  // namespace fsr

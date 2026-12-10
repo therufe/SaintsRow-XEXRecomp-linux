@@ -1,10 +1,11 @@
 // FSR's compute shaders, compiled from AMD's HLSL in FSR\shaders beside the exe the first time a context wants
 // one, as AMD's own build compiles them; the DXIL, or on Vulkan the SPIR-V, is kept in cache\fsr.bin
-#ifndef WIN32_LEAN_AND_MEAN
-#define WIN32_LEAN_AND_MEAN
-#endif
 #ifndef NOMINMAX
 #define NOMINMAX
+#endif
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
 // IUnknown and IStream, which a lean windows.h leaves out
@@ -12,6 +13,14 @@
 #include <d3d12shader.h>
 #include <dxcapi.h>
 #include <wrl/client.h>
+#define FSR_PP(x) (&x)
+#define FSR_IID(x) IID_PPV_ARGS(&x)
+#else
+#include <dxc/dxcapi.h>
+#include "linux/compat/wrl/client.h"
+#define FSR_PP(x) ((x).GetAddressOf())
+#define FSR_IID(x) IID_PPV_ARGS((x).GetAddressOf())
+#endif
 
 #include <algorithm>
 #include <chrono>
@@ -105,6 +114,8 @@ Store& S() {
 }
 
 std::filesystem::path ShaderDir() { return app::ExeDir() / "FSR" / "shaders"; }
+
+std::wstring Widen(const std::string& s) { return std::wstring(s.begin(), s.end()); }
 std::filesystem::path CacheFile() { return app::ExeDir() / "cache" / "fsr.bin"; }
 
 uint64_t HashSources() {
@@ -118,8 +129,8 @@ uint64_t HashSources() {
     for (const std::filesystem::path& f : files) {
         std::ifstream in(f, std::ios::binary);
         std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
-        std::wstring name = f.lexically_relative(ShaderDir()).wstring();
-        h = gpu::Hash64(name.data(), name.size() * sizeof(wchar_t), h);
+        std::string name = f.lexically_relative(ShaderDir()).string();
+        h = gpu::Hash64(name.data(), name.size(), h);
         h = gpu::Hash64(text.data(), text.size(), h);
     }
     return h;
@@ -148,26 +159,31 @@ void Save(uint64_t key, const std::vector<uint8_t>& code) {
 }
 
 DxcCreateInstanceProc Dxc() {
+#ifdef _WIN32
     static DxcCreateInstanceProc create = [] {
         HMODULE m = LoadLibraryW(L"dxcompiler.dll");
         return m ? reinterpret_cast<DxcCreateInstanceProc>(GetProcAddress(m, "DxcCreateInstance")) : nullptr;
     }();
     return create;
+#else
+    // the Linux build links libdxcompiler.so, so its entry point is always there
+    return DxcCreateInstance;
+#endif
 }
 
 IDxcUtils* Utils() {
     static ComPtr<IDxcUtils> utils;
-    if (!utils && Dxc()) Dxc()(CLSID_DxcUtils, IID_PPV_ARGS(&utils));
+    if (!utils && Dxc()) Dxc()(CLSID_DxcUtils, FSR_IID(utils));
     return utils.Get();
 }
 
 // AMD's command line for the pass
 std::vector<std::wstring> Arguments(const Pass& p) {
-    std::filesystem::path dir = ShaderDir();
+    std::wstring dir = Widen(ShaderDir().string());
     std::vector<std::wstring> args = {
-        (dir / p.file).wstring(),
+        dir + L"/" + p.file,
         L"-E", L"CS",
-        L"-I", (dir / p.include).wstring(),
+        L"-I", dir + L"/" + p.include,
         L"-Wno-for-redefinition", L"-Wno-ambig-lit-shift",
         L"-DFFX_GPU=1", L"-DFFX_HLSL=1",
         p.half ? L"-DFFX_HALF=1" : L"-DFFX_HALF=0",
@@ -195,12 +211,12 @@ bool Compile(const Pass& p, const std::vector<std::wstring>& args, std::vector<u
     ComPtr<IDxcIncludeHandler> includes;
     ComPtr<IDxcBlobEncoding> source;
     IDxcUtils* utils = Utils();
-    if (!utils || FAILED(Dxc()(CLSID_DxcCompiler, IID_PPV_ARGS(&compiler)))) {
+    if (!utils || FAILED(Dxc()(CLSID_DxcCompiler, FSR_IID(compiler)))) {
         LOGE("FSR: dxcompiler.dll was not found beside the exe");
         return false;
     }
-    utils->CreateDefaultIncludeHandler(&includes);
-    if (FAILED(utils->LoadFile(args[0].c_str(), nullptr, &source))) {
+    utils->CreateDefaultIncludeHandler(FSR_PP(includes));
+    if (FAILED(utils->LoadFile(args[0].c_str(), nullptr, FSR_PP(source)))) {
         LOGE("FSR: %ls is missing", args[0].c_str());
         return false;
     }
@@ -208,22 +224,23 @@ bool Compile(const Pass& p, const std::vector<std::wstring>& args, std::vector<u
     for (const std::wstring& a : args) argv.push_back(a.c_str());
     DxcBuffer src{source->GetBufferPointer(), source->GetBufferSize(), DXC_CP_ACP};
     ComPtr<IDxcResult> result;
-    compiler->Compile(&src, argv.data(), UINT32(argv.size()), includes.Get(), IID_PPV_ARGS(&result));
+    compiler->Compile(&src, argv.data(), UINT32(argv.size()), includes.Get(), FSR_IID(result));
     HRESULT status = E_FAIL;
     if (result) result->GetStatus(&status);
     if (FAILED(status)) {
         ComPtr<IDxcBlobUtf8> err;
-        if (result) result->GetOutput(DXC_OUT_ERRORS, IID_PPV_ARGS(&err), nullptr);
+        if (result) result->GetOutput(DXC_OUT_ERRORS, FSR_IID(err), nullptr);
         LOGE("FSR: %ls failed: %s", p.file, err ? err->GetStringPointer() : "no compiler output");
         return false;
     }
     ComPtr<IDxcBlob> obj;
-    result->GetOutput(DXC_OUT_OBJECT, IID_PPV_ARGS(&obj), nullptr);
+    result->GetOutput(DXC_OUT_OBJECT, FSR_IID(obj), nullptr);
     auto* bytes = static_cast<const uint8_t*>(obj->GetBufferPointer());
     code.assign(bytes, bytes + obj->GetBufferSize());
     return true;
 }
 
+#ifdef _WIN32
 Bindings* BindingsFor(Blob& b, D3D_SHADER_INPUT_TYPE type) {
     switch (type) {
         case D3D_SIT_CBUFFER: return &b.cbvs;
@@ -243,7 +260,7 @@ Bindings* BindingsFor(Blob& b, D3D_SHADER_INPUT_TYPE type) {
 bool ListDxilBindings(Blob& b) {
     DxcBuffer buf{b.code.data(), b.code.size(), 0};
     ComPtr<ID3D12ShaderReflection> r;
-    if (!Utils() || FAILED(Utils()->CreateReflection(&buf, IID_PPV_ARGS(&r)))) return false;
+    if (!Utils() || FAILED(Utils()->CreateReflection(&buf, FSR_IID(r)))) return false;
     D3D12_SHADER_DESC desc;
     r->GetDesc(&desc);
     for (UINT i = 0; i < desc.BoundResources; i++) {
@@ -255,6 +272,7 @@ bool ListDxilBindings(Blob& b) {
     }
     return true;
 }
+#endif
 
 // SPIR-V's instructions and words the bindings are read from
 constexpr uint32_t kSpirvMagic = 0x07230203;
@@ -382,7 +400,11 @@ bool ListSpirvBindings(Blob& b) {
 
 // the bindings the compiled code names, then the blob pointing at them
 bool Reflect(Blob& b) {
+#ifdef _WIN32
     bool listed = fsr::OnVulkan() ? ListSpirvBindings(b) : ListDxilBindings(b);
+#else
+    bool listed = ListSpirvBindings(b);
+#endif
     if (!listed) return false;
     FfxShaderBlob& f = b.ffx;
     f.data = b.code.data();
