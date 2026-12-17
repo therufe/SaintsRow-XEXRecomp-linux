@@ -76,19 +76,21 @@ DXGI_FORMAT HostTextureFormat(const xenos::TextureFetch& t) {
     return is_signed && fi.host_signed != DXGI_FORMAT_UNKNOWN ? fi.host_signed : fi.host;
 }
 
-// which of the stage's fetches are flat (FlatFetch)
-void FlatFetches(const State& s, const ShaderInfo& info, bool flat[32]) {
+// which of the stage's fetches are flat (FlatFetch) or deep (DeepFetch)
+void FlatFetches(const State& s, const ShaderInfo& info, bool flat[32], bool deep[32]) {
     for (uint32_t i = 0; i < info.textures.size() && i < 32; i++) {
-        if (info.textures[i].dimension != uint8_t(xenos::Dimension::D3)) continue;
+        uint8_t dim = info.textures[i].dimension;
+        if (dim != uint8_t(xenos::Dimension::D3) && dim != uint8_t(xenos::Dimension::D2)) continue;
         uint32_t fetch[6];
         ReadFetch(s, info.textures[i].fetch, fetch);
-        flat[i] = FlatFetch(info.textures[i], xenos::DecodeTextureFetch(fetch));
+        xenos::TextureFetch t = xenos::DecodeTextureFetch(fetch);
+        flat[i] = FlatFetch(info.textures[i], t);
+        deep[i] = DeepFetch(info.textures[i], t);
     }
 }
 
 bool DirectTopology(uint32_t prim, D3D_PRIMITIVE_TOPOLOGY& topo) {
     switch (prim) {
-        case kPrimPointList: topo = D3D_PRIMITIVE_TOPOLOGY_POINTLIST; return true;
         case kPrimLineList: topo = D3D_PRIMITIVE_TOPOLOGY_LINELIST; return true;
         case kPrimLineStrip: topo = D3D_PRIMITIVE_TOPOLOGY_LINESTRIP; return true;
         case kPrimTriangleList: topo = D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST; return true;
@@ -123,10 +125,46 @@ Rect GuestScissor(const State& s, uint32_t w, uint32_t h) {
     return {clamp(x1, w), clamp(y1, h), clamp(x2, w), clamp(y2, h)};
 }
 
+namespace {
+
+// integer formats the host holds as floats, the value an integer fetch reads
+struct IntegerTexels {
+    DXGI_FORMAT host;  // the format's own
+    DXGI_FORMAT held = DXGI_FORMAT_UNKNOWN;
+    uint32_t bits;
+};
+constexpr IntegerTexels kIntegerTexels[] = {
+    {DXGI_FORMAT_R8_UNORM, DXGI_FORMAT_R32_FLOAT, 8},
+    {DXGI_FORMAT_R8G8_UNORM, DXGI_FORMAT_R32G32_FLOAT, 8},
+    {DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R32G32B32A32_FLOAT, 8},
+    {DXGI_FORMAT_R16_UNORM, DXGI_FORMAT_R32_FLOAT, 16},
+    {DXGI_FORMAT_R16G16_UNORM, DXGI_FORMAT_R32G32_FLOAT, 16},
+    {DXGI_FORMAT_R16G16B16A16_UNORM, DXGI_FORMAT_R32G32B32A32_FLOAT, 16},
+};
+
+}  // namespace
+
+bool IntegerResolve(const ResolveArgs& r, DXGI_FORMAT& held, float ints[4]) {
+    if (r.dst_number < 2) return false;
+    DXGI_FORMAT host = xenos::Info(xenos::TexFormat(r.dst_format)).host;
+    for (const IntegerTexels& e : kIntegerTexels) {
+        if (e.host != host) continue;
+        bool is_signed = r.dst_number == 3;
+        float top = std::exp2(float(is_signed ? e.bits - 1 : e.bits));
+        held = e.held;
+        ints[0] = is_signed ? -top : 0;
+        ints[1] = top - 1;
+        ints[2] = std::exp2(float(r.dst_exp_adjust));
+        return true;
+    }
+    return false;
+}
+
 // the title's viewport over a w x h target: window = ndc * scale + offset, mapped to the host's ndc
 void FillDrawConstants(const State& s, uint32_t width, uint32_t height, float scale, DrawConstants& c) {
-    float w = float(width);
-    float h = float(height);
+    // title pixels under the host viewport, which ends on a whole host pixel
+    float w = std::ceil(width * scale) / scale;
+    float h = std::ceil(height * scale) / scale;
     uint32_t vte = s.Reg(kPaClVteCntl);
     auto vp = [&](uint32_t i, float fallback) { return Bits(vte, i, 1) ? s.RegF(kPaClVportXScale + i) : fallback; };
     float xs = vp(0, 1);
@@ -141,23 +179,22 @@ void FillDrawConstants(const State& s, uint32_t width, uint32_t height, float sc
         yo += float(SignedBits(wo, 16, 15));
     }
     // Direct3D 9 pixel centres sit on whole coordinates: positions move half a host pixel, so an edge through a title
-    // pixel centre covers that whole title pixel. Screen passes read their inputs the rest of the way back to copy
-    // pixel exact; depth or stencil tested draws read them where they cover, the way a shadow mask they look up was
-    // drawn
+    // pixel centre covers that whole title pixel. Inputs are read where the pixel covers; resolves sampled back by
+    // resolve_shift then read as the console's textures do, so copies stay pixel exact at any scale
     bool whole_centres = !Bits(s.Reg(kPaSuVtxCntl), 0, 1);
     if (whole_centres) {
         xo += 0.5f / scale;
         yo += 0.5f / scale;
     }
     c = {};
-    bool tested = Bits(s.Reg(kRbDepthControl), 0, 2) != 0;
-    if (whole_centres && !tested) c.input_shift = (scale - 1) / 2;
     c.ndc_scale[0] = xs * 2 / w;
     c.ndc_scale[1] = -ys * 2 / h;
     c.ndc_scale[2] = zs;
     c.ndc_offset[0] = xo * 2 / w - 1;
     c.ndc_offset[1] = 1 - yo * 2 / h;
     c.ndc_offset[2] = zo;
+    c.point_ndc[0] = 2 / w;
+    c.point_ndc[1] = 2 / h;
     uint32_t cc = s.Reg(kRbColorControl);
     c.alpha_func = Bits(cc, 3, 1) ? Bits(cc, 0, 3) : 7;
     c.alpha_ref = s.RegF(kRbAlphaRef);
@@ -169,6 +206,18 @@ void FillDrawConstants(const State& s, uint32_t width, uint32_t height, float sc
         bool on = Bits(clip, i, 1) && !Bits(clip, 16, 1);
         if (on) std::memcpy(c.clip[i], s.clip_planes[i], sizeof(c.clip[i]));
     }
+    for (uint32_t i = 0; i < 4; i++) c.color_exp[i] = float(SignedBits(ColorInfo(s, i), 20, 6));
+}
+
+// PA_SU_POINT_SIZE (height low, width high) and PA_SU_POINT_MINMAX hold radii in 12.4
+void FillPointConstants(const State& s, DrawConstants& c) {
+    uint32_t size = s.Reg(kPaSuPointSize);
+    uint32_t limit = s.Reg(kPaSuPointMinmax);
+    c.points = 1;
+    c.point_size[0] = Bits(size, 16, 16) / 8.0f;
+    c.point_size[1] = Bits(size, 0, 16) / 8.0f;
+    c.point_limit[0] = Bits(limit, 0, 16) / 8.0f;
+    c.point_limit[1] = Bits(limit, 16, 16) / 8.0f;
 }
 
 // 16 bit indices widened, a strip cut as the host's 32 bit one; their range without cuts, in one branch free pass

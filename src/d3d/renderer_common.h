@@ -37,16 +37,38 @@ std::array<float, 9> ColourBlindMatrix(uint32_t mode);
 // host alpha to coverage leaves out, so the shader writes the coverage over the host samples (bits 9 to 12) itself.
 // Bits for DrawConstants::alpha_func, 0 when off
 constexpr uint32_t kAlphaDither = 0x100;
+constexpr uint32_t kAlphaEdge = 0x4000;  // the coverage comes from the alpha test's edge
+
+// a draw cut out by its alpha test alone, such as trees, which MSAA leaves jagged
+inline bool AlphaCutout(const State& s) {
+    constexpr float kCutoutRef = 3.5f / 255;  // the rest of the world is tested at 3 (82191328)
+    uint32_t cc = s.Reg(kRbColorControl);
+    uint32_t func = cc & 7;
+    bool greater = func == 4 || func == 6;
+    return (cc & 8) && greater && s.RegF(kRbAlphaRef) > kCutoutRef;
+}
+
 inline uint32_t AlphaDither(const State& s, uint32_t host_samples) {
     uint32_t cc = s.Reg(kRbColorControl);
-    if (!(cc & 0x10)) return 0;
-    return kAlphaDither | host_samples << 9 | (cc >> 24) << 16;
+    bool to_mask = (cc & 0x10) != 0;
+    bool edge = !to_mask && host_samples > 1 && AlphaCutout(s);
+    if (!to_mask && !edge) return 0;
+    uint32_t dither = kAlphaDither | host_samples << 9 | (cc >> 24) << 16;
+    return edge ? dither | kAlphaEdge : dither;
 }
 
 // under TAA's jitter the dither goes over host pixels and marks the motion target, so TAA averages each 2x2 quad back
 constexpr uint32_t kAlphaDitherMarked = 0x2000;
 inline uint32_t MarkAlphaDither(uint32_t alpha_func) {
     return alpha_func & kAlphaDither ? alpha_func | kAlphaDitherMarked : alpha_func;
+}
+
+// host pixels a screen pass reads its inputs back by to copy exactly; depth or stencil tested draws read where they
+// cover, as the shadow mask they look up was drawn
+inline float InputShift(const State& s, float scale) {
+    bool whole_centres = !(s.Reg(kPaSuVtxCntl) & 1);
+    bool tested = (s.Reg(kRbDepthControl) & 3) != 0;
+    return whole_centres && !tested ? (scale - 1) / 2 : 0;
 }
 
 constexpr int kAoConstants = 56;  // kViewHlsl's b1
@@ -78,8 +100,7 @@ const ShaderHooks& ShadowFilterHooks();
 
 // the sun shadow map's side, the game's only depth surface this wide (82186038)
 constexpr uint32_t kSunMapSide = 960;
-// SHADOW RESOLUTION: a target's host scale, the sun map's raised to the chosen side and halved level times, never
-// below the stock side
+// SHADOW RESOLUTION: a target's host scale, the sun map's raised to the chosen side, its edge held lower past level 0
 float TargetScale(bool depth, uint32_t width, float scale, uint32_t level = 0);
 // the sun map's target, one per level
 inline bool SunMapTarget(bool depth, uint32_t width) { return depth && width == kSunMapSide; }

@@ -53,6 +53,7 @@ struct ShaderInfo {
     std::vector<VertexFetch> fetches;
     uint32_t exports = 0;  // vertex: interpolators written, pixel: colour targets
     bool writes_depth = false;
+    bool writes_point_size = false;  // vertex: exports a point diameter
     bool kills = false;
     bool memexport = false;  // left out
     bool fetch_anywhere = false;  // vertex: a fetch reads at an index the shader computed, not its own
@@ -69,8 +70,11 @@ struct ShaderOptions {
     bool alpha_test = false;
     uint8_t tex_flags[32] = {};  // per ShaderInfo::textures entry, an extension's (Extension::Sampled)
     bool flat[32] = {};  // per ShaderInfo::textures entry: a 3D or stacked fetch whose texture is 2D, sampled as 2D
+    bool deep[32] = {};  // per ShaderInfo::textures entry: a 2D fetch whose texture is 3D, sampled as 3D
     bool motion = false;  // also the previous position and a motion vector into colour target kMotionTarget
     bool sampler_heap = false;  // samplers picked from the whole heap by DrawConstants' slots
+    bool title_depth = false;  // depth kept as the title writes it, for titles that keep far at 0 themselves
+    uint8_t unused[3] = {};  // size a multiple of 8, as titles write options as bytes
 };
 constexpr uint32_t kSamplerHeapSlots = 2048;  // D3D12's most shader visible samplers
 constexpr uint32_t kMotionTarget = 4;  // past the title's four
@@ -143,7 +147,14 @@ struct DrawConstants {
     uint32_t vs_samplers[32];  // each texture's sampler in the heap, with ShaderOptions::sampler_heap
     uint32_t ps_samplers[32];
     uint32_t point_ps;  // of resolved_ps, those sampled point filtered
-    uint32_t unused[3];  // cbuffer arrays start on 16 bytes
+    uint32_t wide_ps;   // pixel textures read into a smaller target, each tap averaged over the console's texels
+    float wide_scale;   // host texels per title texel of those
+    uint32_t points;    // a point list drawn as quads, 6 vertices a point
+    float point_size[2];   // PA_SU_POINT_SIZE diameter, title pixels
+    float point_limit[2];  // PA_SU_POINT_MINMAX, the diameter a vertex shader's size is held to
+    float point_ndc[2];    // clip units per title pixel
+    uint32_t unused[2];  // cbuffer arrays start on 16 bytes
+    float color_exp[4];  // each colour target's RB_COLOR_INFO exponent bias, its output times 2 to it
 };
 
 // b3, per fetch instruction

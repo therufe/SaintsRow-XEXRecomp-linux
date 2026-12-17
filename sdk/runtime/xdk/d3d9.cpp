@@ -25,6 +25,7 @@
 
 #include "app/app.h"
 #include "gpu/backend.h"
+#include "gpu/compiler.h"
 #include "gpu/xenos_format.h"
 #include "kernel/memory.h"
 #include "xdk/hle.h"
@@ -1271,6 +1272,7 @@ struct ResolveCall {
     const gpu::Rect* rect = nullptr;
     int32_t dst_x = 0;
     int32_t dst_y = 0;
+    uint32_t level = 0;
     uint32_t face = 0;
     uint32_t color = 0;  // the clear's guest float4, 0 for black
     float z = 1;
@@ -1295,11 +1297,25 @@ void ResolveTo(uint32_t dev, const ResolveCall& c) {
     r.swap = (R32(f + 12) >> 1 & 7) != 0;
     // the library moves flags bits 26 to 31 into RB_COPY_DEST_INFO's signed exponent bias
     r.exp_bias = int32_t(c.flags) >> 26;
+    // as the library: fetch dword 3 bit 0 integer texels, dword 0 bits 2 to 3 the first component's sign
+    uint32_t d3 = R32(f + 12);
+    bool is_signed = (R32(f) >> 2 & 3) == 1;
+    r.dst_number = (d3 & 1 ? 2 : 0) + is_signed;
+    // float formats, the _EXPAND ones (27 to 29) among them
+    constexpr uint64_t kFloatFormats = 0x7ull << 27 | 0x7ull << 30 | 0x7ull << 36 | 1ull << 57 | 1ull << 63;
+    if (kFloatFormats >> r.dst_format & 1) r.dst_number = 7;
+    r.dst_exp_adjust = int32_t(d3 << 13) >> 26;
     uint32_t width = (d2 & 0x1FFF) + 1;
     r.dst_height = (d2 >> 13 & 0x1FFF) + 1;
     // the copy spans the texture as its fetch reads it, not the pitch past its width
     r.dst_pitch = width;
-    r.rect = c.rect ? *c.rect : gpu::Rect{0, 0, int32_t(width), int32_t(r.dst_height)};
+    // fetch dword 4 bits 6 to 9: the last mip level
+    r.dst_level = c.level;
+    uint32_t most = uint32_t(std::bit_width(std::max(width, r.dst_height)));
+    r.dst_levels = std::max(std::min((R32(f + 16) >> 6 & 0xF) + 1, most), c.level + 1);
+    int32_t level_w = int32_t(std::max(width >> c.level, 1u));
+    int32_t level_h = int32_t(std::max(r.dst_height >> c.level, 1u));
+    r.rect = c.rect ? *c.rect : gpu::Rect{0, 0, level_w, level_h};
     r.dst_x = c.dst_x;
     r.dst_y = c.dst_y;
     constexpr uint32_t kDimensionCube = 3;  // fetch dword 5 bits 9 to 10
@@ -1443,6 +1459,7 @@ HLE_FUNC(D3DDevice_Resolve) {
         c.dst_x = int32_t(R32(a[4]));
         c.dst_y = int32_t(R32(a[4] + 4));
     }
+    c.level = a[5];
     c.face = a[6];
     c.color = a[7];
     c.z = float(a.Float(0));
@@ -1452,12 +1469,44 @@ HLE_FUNC(D3DDevice_Resolve) {
 }
 
 #ifdef SUB_D3DTexture_LockRect
+#ifdef SUB_D3DTexture_UnlockRect
+// level 0 of each locked texture as its lock found it
+std::unordered_map<uint32_t, uint64_t> g_locked;
+
+uint64_t LevelHash(uint32_t texture) {
+    uint32_t fetch[6];
+    for (uint32_t i = 0; i < 6; i++) fetch[i] = R32(texture + XDK_Texture_FetchConstant + i * 4);
+    xenos::TextureFetch t = xenos::DecodeTextureFetch(fetch);
+    xenos::Level l = xenos::Levels(t)[0];
+    size_t bytes = size_t(l.pitch_blocks) * l.rows_blocks * xenos::Info(t.format).bytes;
+    return gpu::Hash64(HostPtr(l.address), bytes);
+}
+#endif
+
 // (texture, level, locked rect, rect, flags): the CPU reads level 0 from now on, so its resolves reach guest memory
 HLE_AFTER(D3DTexture_LockRect) {
     if (!a[0] || a[1]) return;
     gpu::CopyArgs c;
     SurfaceFetch(a[0], c.src);
     std::lock_guard lock(g_lock);
+    Backend()->Copy(c);
+#ifdef SUB_D3DTexture_UnlockRect
+    g_locked[a[0]] = LevelHash(a[0]);
+#endif
+}
+#endif
+
+#if defined(SUB_D3DTexture_LockRect) && defined(SUB_D3DTexture_UnlockRect)
+// (texture, level): level 0 changed since the lock, the CPU wrote it, so its resolve gives way to guest memory
+HLE_AFTER(D3DTexture_UnlockRect) {
+    std::lock_guard lock(g_lock);
+    auto it = g_locked.find(a[0]);
+    if (a[1] || it == g_locked.end()) return;
+    bool wrote = LevelHash(a[0]) != it->second;
+    g_locked.erase(it);
+    if (!wrote) return;
+    gpu::CopyArgs c;
+    SurfaceFetch(a[0], c.dst);
     Backend()->Copy(c);
 }
 #endif

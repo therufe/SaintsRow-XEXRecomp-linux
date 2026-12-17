@@ -22,6 +22,7 @@
 #include <functional>
 #include <mutex>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include "gpu/shaders.h"
@@ -104,6 +105,33 @@ inline bool FlatFetch(const TextureBinding& b, const xenos::TextureFetch& t) {
     return b.dimension == uint8_t(xenos::Dimension::D3) && t.dimension == xenos::Dimension::D2;
 }
 
+// a 2D fetch whose fetch constant holds a volume: sampled as 3D
+inline bool DeepFetch(const TextureBinding& b, const xenos::TextureFetch& t) {
+    return b.dimension == uint8_t(xenos::Dimension::D2) && t.dimension == xenos::Dimension::D3;
+}
+
+// the fetch constant's filters, overridden by the instruction's where it sets them, are point both ways
+inline bool PointFiltered(const TextureBinding& b, const xenos::TextureFetch& t) {
+    uint32_t mag = b.mag != kFilterFromFetch ? b.mag : t.mag_filter;
+    uint32_t min = b.min != kFilterFromFetch ? b.min : t.min_filter;
+    return !(mag & 1) && !(min & 1);
+}
+
+// a stage's textures that are resolves and their shift (DrawConstants::resolved_ps)
+struct ResolveShift {
+    uint32_t slots = 0;
+    uint32_t point = 0;  // of slots, those point filtered (DrawConstants::point_ps)
+    float shift = 0;
+};
+
+// slot reads a 2D resolve at scale: host texel i holds title position i / scale, the console's texel i title position
+// i. Below 1 the shift is negative, so point reads land on whole texels at 1:1 too
+inline void AddResolve(ResolveShift& r, uint32_t slot, float scale, bool point) {
+    r.slots |= 1u << slot;
+    if (point) r.point |= 1u << slot;
+    r.shift = (scale - 1) / 2;
+}
+
 inline uint32_t PhysicalOf(uint32_t address) { return address & (mem::kPhysicalSize - 1); }
 
 // the title never says how tall a target is: the scissor it draws with is its height
@@ -120,9 +148,9 @@ inline uint64_t TargetMapKey(uint32_t base, uint32_t format, uint32_t samples, b
     return k ^ key * 0x9E3779B97F4A7C15ull;
 }
 
-// a pixel is in the rect when its centre is, as the scaled geometry rasterizes, so tiles meet without a gap
+// host pixel i holds title position i / scale, as the scaled geometry rasterizes, so tiles meet without a gap
 inline RECT HostRect(const Rect& r, float scale) {
-    auto edge = [scale](int32_t v) { return LONG(std::ceil(v * scale - 0.5f)); };
+    auto edge = [scale](int32_t v) { return LONG(std::ceil(v * scale)); };
     return {edge(r.x1), edge(r.y1), edge(r.x2), edge(r.y2)};
 }
 
@@ -135,7 +163,9 @@ struct IndexRange {
 template <class F>
 void EachSpan(const xenos::TextureFetch& t, const std::vector<xenos::Level>& levels, F f) {
     const xenos::FormatInfo& fi = xenos::Info(t.format);
+    uint32_t last = 0;
     for (const xenos::Level& l : levels) {
+        if (std::exchange(last, l.address) == l.address) continue;  // the packed tail is one tile
         uint64_t bytes = uint64_t(l.pitch_blocks) * l.rows_blocks * fi.bytes;
         uint64_t total = l.face_stride ? uint64_t(l.face_stride) * (t.depth - 1) + bytes : bytes;
         f(l.address, uint32_t(std::min<uint64_t>(total, UINT32_MAX - l.address)));
@@ -264,12 +294,16 @@ void WriteBmp(const std::filesystem::path& path, uint32_t w, uint32_t h, const s
 uint64_t SpanHash(const void* data, size_t n, uint64_t seed);
 uint64_t GuestHash(const xenos::TextureFetch& t, const std::vector<xenos::Level>& levels);
 DXGI_FORMAT HostTextureFormat(const xenos::TextureFetch& t);
-// which of the stage's fetches are flat (FlatFetch)
-void FlatFetches(const State& s, const ShaderInfo& info, bool flat[32]);
+// which of the stage's fetches are flat (FlatFetch) or deep (DeepFetch)
+void FlatFetches(const State& s, const ShaderInfo& info, bool flat[32], bool deep[32]);
 // the window scissor in the target's pixels, within w x h
 Rect GuestScissor(const State& s, uint32_t w, uint32_t h);
+// an integer destination: the host format holding it and the resolve pass's ints (range, exponent adjust)
+bool IntegerResolve(const ResolveArgs& r, DXGI_FORMAT& held, float ints[4]);
 // the title's viewport over a w x h target of scale host pixels per title pixel
 void FillDrawConstants(const State& s, uint32_t width, uint32_t height, float scale, DrawConstants& c);
+// a point list drawn as quads: its size and limits
+void FillPointConstants(const State& s, DrawConstants& c);
 // the topology of a primitive type the host draws as the title gives it; false for the ones made lists
 bool DirectTopology(uint32_t prim, D3D_PRIMITIVE_TOPOLOGY& topo);
 // 16 bit indices widened, a strip cut as the host's 32 bit one; their range without cuts

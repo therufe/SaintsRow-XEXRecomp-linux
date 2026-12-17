@@ -1364,7 +1364,7 @@ private:
     // the sun shadow cascades the sun map's receivers read, and their rows, a texel each
     uint32_t cascade_count_ = 0;
     uint32_t cascade_bases_[kSunCascades] = {};
-    uint32_t sun_level_ = 0;  // the sun map run's, its target's resolution halved by it
+    uint32_t sun_level_ = 0;  // 1 for a sun map past the first, its edge held lower
     Image cascade_rows_;
     OcclusionArgs clouds_args_;
     // the scene's motion between kClearMotionBegin and kClearSceneEnd, while TAA is on
@@ -1379,7 +1379,7 @@ private:
         uint32_t w = 0;
         uint32_t h = 0;
         uint32_t samples = 1;
-        float inverse[16] = {};  // this frame's title clip space back to the world
+        double inverse[4][4] = {};  // this frame's title clip space back to the world
         float last_clip[16] = {};
         bool has_last = false;
         float reproject[16] = {};
@@ -3688,6 +3688,7 @@ bool VulkanBackend::BindTargets(const State& s, const ShaderInfo& ps, Bound& b, 
 // filters the screen and stays put
 void VulkanBackend::TitleDrawConstants(const State& s, const Bound& b, DrawConstants& c) const {
     FillDrawConstants(s, b.w, b.h, b.scale, c);
+    c.input_shift = InputShift(s, b.scale);
     c.alpha_func |= AlphaDither(s, HostSamples(SurfaceSamples(s)));
     bool screen = b.rt && !b.ds;
     if (motion_.open && b.w == motion_.width && !screen) {
@@ -4060,8 +4061,9 @@ void VulkanBackend::Draw(const State& s, const DrawArgs& a) {
     ps_opt.vpos_reg = s.link.vpos_reg;
     bool alpha_tested = Bits(s.Reg(kRbColorControl), 3, 1) && Bits(s.Reg(kRbColorControl), 0, 3) != 7;
     ps_opt.alpha_test = alpha_tested || AlphaDither(s, HostSamples(SurfaceSamples(s)));
-    FlatFetches(s, s.vs->info, vs_opt.flat);
-    if (s.ps) FlatFetches(s, s.ps->info, ps_opt.flat);
+    bool unread[32] = {};  // shaders.cpp copy samples a volume through a 2D fetch as 2D
+    FlatFetches(s, s.vs->info, vs_opt.flat, unread);
+    if (s.ps) FlatFetches(s, s.ps->info, ps_opt.flat, unread);
     if (s.ps && (sr::Get().shadow_filter != sr::kFilterSharp || cascade_count_)) {
         ShadowFlags(s, s.ps->info, ps_opt.tex_flags);
     }
@@ -5520,7 +5522,7 @@ void VulkanBackend::ShadowMask(const State& s, const OcclusionArgs& a) {
     uint32_t height = TargetHeight(s);
     Target* rt = ColorTarget(s, 0, height);
     Target* ds = DepthTarget(s, height);
-    if (!rt || !ds || rt->w != ds->w || rt->h != ds->h || rt->samples != 1) return;
+    if (!rt || !ds || rt->w != ds->w || rt->h != ds->h || rt->samples != ds->samples) return;
     uint32_t mask_w = std::max(rt->w, shadow_mask_.w);
     uint32_t mask_h = std::max(rt->h, shadow_mask_.h);
     if (!EnsurePassTarget(shadow_mask_, kAoFormat, mask_w, mask_h)) return;
@@ -5543,7 +5545,8 @@ void VulkanBackend::ShadowMask(const State& s, const OcclusionArgs& a) {
     PassOut mask = Out(shadow_mask_);
     mask.w = rt->w;
     mask.h = rt->h;
-    if (FullPass(passes, "vs", "mask_caster", mask, {Src(*ds), Src(*rt)}, c, kAoConstants)) {
+    // a multisampled mask is read at t2
+    if (FullPass(passes, "vs", "mask_caster", mask, {Src(*ds), Src(*rt), Src(*rt)}, c, kAoConstants)) {
         FullPass(passes, "vs", "mask_soft", Out(*rt), {Src(*ds), Src(shadow_mask_)}, c, kAoConstants);
     }
 }
@@ -5650,7 +5653,8 @@ void VulkanBackend::BeginMotion(const State& s, const MotionCamera& camera) {
     motion_.open = false;
     motion_.completed = false;
     bool jitter = Taa() || (upscale_.scene && Fsr());
-    Target* rt = jitter || generation_swap_ ? ColorTarget(s, 0, TargetHeight(s)) : nullptr;
+    bool wanted = jitter || generation_swap_ || sr::Get().motion_blur;
+    Target* rt = wanted ? ColorTarget(s, 0, TargetHeight(s)) : nullptr;
     if (!rt || !EnsureMotionTargets(rt->w, rt->h, rt->samples)) {
         motion_.has_last = false;
         return;
@@ -5817,15 +5821,15 @@ void VulkanBackend::BindMotion(const State& s, const DrawArgs& a, const ShaderIn
     uint64_t signature = Hash64(parts, sizeof(parts));
     auto reads = [&](uint32_t constant) { return vs.constants[constant / 128] >> (constant / 2 % 64) & 1; };
     bool placed = reads(kWorldViewProj) && reads(kWorldViewProj + 2);
-    float origin[4] = {};
+    double origin[4] = {};
     for (uint32_t r = 0; r < 4 && placed; r++) {
         float t = std::bit_cast<float>(Be32(s.consts + (kWorldViewProj + r) * 16 + 12));
-        for (uint32_t c = 0; c < 4; c++) origin[c] += t * motion_.inverse[r * 4 + c];
+        for (uint32_t c = 0; c < 4; c++) origin[c] += t * motion_.inverse[r][c];
     }
     placed = placed && std::isfinite(origin[3]) && origin[3] != 0;
     float pos[3];
     for (uint32_t i = 0; i < 3 && placed; i++) {
-        pos[i] = std::round(origin[i] / origin[3] * kPlaceSteps) / kPlaceSteps;
+        pos[i] = float(std::round(origin[i] / origin[3] * kPlaceSteps) / kPlaceSteps);
         placed = std::isfinite(pos[i]);
     }
     MotionHistory::Draw& now = motion_history_.Record(signature, placed ? pos : nullptr, vs.constants, s.consts);

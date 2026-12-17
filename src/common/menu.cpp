@@ -63,7 +63,7 @@ const char* const kShadowFilterNames[] = {"SHARP (DEFAULT)", "SOFT", "PCSS"};
 const char* const kMinimapSizeNames[] = {"LARGE (DEFAULT)", "MEDIUM", "SMALL", "VERY SMALL"};
 constexpr app::Renderer kRenderers[] = {app::Renderer::D3D12, app::Renderer::D3D11, app::Renderer::Vulkan};
 const char* const kRendererNames[] = {"DIRECTX 12", "DIRECTX 11", "VULKAN"};
-constexpr uint32_t kShadowSizes[] = {960, 1024, 2048, 3072, 4096, 6144, 8192};
+constexpr uint32_t kShadowSizes[] = {0, 960, 1024, 2048, 3072, 4096, 6144, 8192};
 constexpr uint32_t kDistances[] = {1, 2, 4, 6, 8};
 constexpr uint32_t kFpsCaps[] = {30, 60, 75, 90, 120, 144, 165, 240, 360, app::kFpsCapRefresh, 0};
 
@@ -146,12 +146,15 @@ enum RowId {
     kAniso,
     kShadowResolution,
     kShadowFilter,
-    kDrawDistance,
     kItemGlow,
     kDepthOfField,
     kMotionBlur,
     kHdrRendering,
     kShaderCompilation,
+    kObjectDistance,
+    kDetailDistance,
+    kShadowDistance,
+    kWorldCulling,
     kSkipIntros,
     kTutorials,
     kAchievementNotification,
@@ -213,12 +216,16 @@ constexpr Row kSettingsRows[] = {
     {Kind::Value, kAniso, "ANISOTROPIC FILTERING"},
     {Kind::Value, kShadowResolution, "SHADOW RESOLUTION"},
     {Kind::Value, kShadowFilter, "SHADOW FILTERING"},
-    {Kind::Value, kDrawDistance, "DRAW DISTANCE"},
     {Kind::Value, kItemGlow, "ITEM GLOW"},
     {Kind::Value, kDepthOfField, "DEPTH OF FIELD"},
     {Kind::Value, kMotionBlur, "MOTION BLUR"},
     {Kind::Value, kHdrRendering, "HDR RENDERING"},
     {Kind::Value, kShaderCompilation, "SHADER COMPILATION"},
+    {Kind::Heading, -1, "DRAW DISTANCE"},
+    {Kind::Value, kObjectDistance, "OBJECTS"},
+    {Kind::Value, kDetailDistance, "LEVEL OF DETAIL"},
+    {Kind::Value, kShadowDistance, "SHADOWS"},
+    {Kind::Value, kWorldCulling, "WORLD CULLING"},
     {Kind::Heading, -1, "GENERAL"},
     {Kind::Value, kSkipIntros, "SKIP INTROS"},
     {Kind::Value, kTutorials, "TUTORIALS"},
@@ -481,6 +488,11 @@ void StepName(uint32_t& value, const char* const (&names)[N], int step, char (&t
     std::snprintf(text, sizeof(text), "%s", names[value]);
 }
 
+void StepDistance(uint32_t& value, int step, char (&text)[64]) {
+    uint32_t v = kDistances[StepTable(kDistances, value, step)];
+    std::snprintf(text, sizeof(text), v == 1 ? "GAME DEFAULT" : "%ux", v);
+}
+
 void StepGyroRow(int id, int step, char (&text)[64]) {
     gyro::Settings& g = Get().gyro;
     switch (id) {
@@ -653,17 +665,26 @@ void StepRow(int id, int step, app::Settings& s, char (&text)[64]) {
             break;
         case kShadowResolution: {
             uint32_t size = kShadowSizes[StepTable(kShadowSizes, Get().shadow_resolution, step)];
-            std::snprintf(text, sizeof(text), size == 960 ? "%ux%u (DEFAULT)" : "%ux%u", size, size);
+            if (size) std::snprintf(text, sizeof(text), size == 960 ? "%ux%u (DEFAULT)" : "%ux%u", size, size);
+            else std::snprintf(text, sizeof(text), "OFF");
             break;
         }
         case kShadowFilter:
             StepName(Get().shadow_filter, kShadowFilterNames, step, text);
             break;
-        case kDrawDistance: {
-            uint32_t v = kDistances[StepTable(kDistances, Get().draw_distance, step)];
-            std::snprintf(text, sizeof(text), v == 1 ? "GAME DEFAULT" : "%ux", v);
+        case kObjectDistance:
+            StepDistance(Get().object_distance, step, text);
             break;
-        }
+        case kDetailDistance:
+            StepDistance(Get().detail_distance, step, text);
+            break;
+        case kShadowDistance:
+            StepDistance(Get().shadow_distance, step, text);
+            break;
+        case kWorldCulling:
+            Flip(Get().city_streaming, step);
+            std::snprintf(text, sizeof(text), "%s", Get().city_streaming ? "STREAMING" : "CHUNKS (DEFAULT)");
+            break;
         case kItemGlow:
             Flip(Get().item_glow, step);
             std::snprintf(text, sizeof(text), "%s", OnOff(Get().item_glow));
@@ -883,7 +904,10 @@ void RestoreDefaults(int page) {
     Get().volumetric_clouds = Settings{}.volumetric_clouds;
     Get().shadow_resolution = Settings{}.shadow_resolution;
     Get().shadow_filter = Settings{}.shadow_filter;
-    Get().draw_distance = Settings{}.draw_distance;
+    Get().object_distance = Settings{}.object_distance;
+    Get().detail_distance = Settings{}.detail_distance;
+    Get().shadow_distance = Settings{}.shadow_distance;
+    Get().city_streaming = Settings{}.city_streaming;
     Get().item_glow = Settings{}.item_glow;
     Get().depth_of_field = Settings{}.depth_of_field;
     Get().motion_blur = Settings{}.motion_blur;

@@ -758,7 +758,7 @@ private:
     // the sun shadow cascades the sun map's receivers read, and their rows
     uint32_t cascade_count_ = 0;
     uint32_t cascade_bases_[kSunCascades] = {};
-    uint32_t sun_level_ = 0;  // the sun map run's, its target's resolution halved by it
+    uint32_t sun_level_ = 0;  // 1 for a sun map past the first, its edge held lower
     ComPtr<ID3D11Buffer> cascade_rows_;
     ComPtr<ID3D11ShaderResourceView> cascade_rows_view_;
     OcclusionArgs clouds_args_;
@@ -774,7 +774,7 @@ private:
         uint32_t w = 0;
         uint32_t h = 0;
         uint32_t samples = 1;
-        float inverse[16] = {};  // this frame's title clip space back to the world
+        double inverse[4][4] = {};  // this frame's title clip space back to the world
         float last_clip[16] = {};
         bool has_last = false;
         float reproject[16] = {};
@@ -1873,6 +1873,7 @@ bool D3D11Backend::BindTargets(const State& s, const ShaderInfo& ps, StateKey& k
 // filters the screen and stays put
 void D3D11Backend::TitleDrawConstants(const State& s, const Bound& b, DrawConstants& c) const {
     FillDrawConstants(s, b.w, b.h, b.scale, c);
+    c.input_shift = InputShift(s, b.scale);
     c.alpha_func |= AlphaDither(s, HostSamples(SurfaceSamples(s)));
     bool screen = b.rt && !b.ds;
     if (motion_.open && b.w == motion_.width && !screen) {
@@ -2116,8 +2117,9 @@ void D3D11Backend::Draw(const State& s, const DrawArgs& a) {
     ps_opt.vpos_reg = s.link.vpos_reg;
     bool alpha_tested = Bits(s.Reg(kRbColorControl), 3, 1) && Bits(s.Reg(kRbColorControl), 0, 3) != 7;
     ps_opt.alpha_test = alpha_tested || AlphaDither(s, HostSamples(SurfaceSamples(s)));
-    FlatFetches(s, s.vs->info, vs_opt.flat);
-    if (s.ps) FlatFetches(s, s.ps->info, ps_opt.flat);
+    bool unread[32] = {};  // shaders.cpp copy samples a volume through a 2D fetch as 2D
+    FlatFetches(s, s.vs->info, vs_opt.flat, unread);
+    if (s.ps) FlatFetches(s, s.ps->info, ps_opt.flat, unread);
     if (s.ps && (sr::Get().shadow_filter != sr::kFilterSharp || cascade_count_)) {
         ShadowFlags(s, s.ps->info, ps_opt.tex_flags);
     }
@@ -2960,7 +2962,7 @@ void D3D11Backend::ShadowMask(const State& s, const OcclusionArgs& a) {
     uint32_t height = TargetHeight(s);
     Target* rt = ColorTarget(s, 0, height);
     Target* ds = DepthTarget(s, height);
-    if (!rt || !ds || rt->w != ds->w || rt->h != ds->h || rt->samples != 1) return;
+    if (!rt || !ds || rt->w != ds->w || rt->h != ds->h || rt->samples != ds->samples) return;
     uint32_t mask_w = std::max(rt->w, shadow_mask_.w);
     uint32_t mask_h = std::max(rt->h, shadow_mask_.h);
     if (!EnsurePassTarget(shadow_mask_, kAoFormat, mask_w, mask_h)) return;
@@ -2980,10 +2982,13 @@ void D3D11Backend::ShadowMask(const State& s, const OcclusionArgs& a) {
     static const std::array<std::string, 2> hlsl = ViewPasses(kShadowMaskHlsl);
     FullDraw caster{.hlsl = hlsl[ds->samples > 1].c_str(), .ps = "mask_caster", .rtv = shadow_mask_.rtv.Get(),
                     .w = rt->w, .h = rt->h, .src = {ds->srv.Get(), rt->srv.Get()}, .p = c, .floats = kAoConstants};
+    // a multisampled mask at t2
+    if (rt->samples > 1) std::swap(caster.src[1], caster.src[2]);
     FullDraw soft = caster;
     soft.ps = "mask_soft";
     soft.rtv = rt->rtv.Get();
     soft.src[1] = shadow_mask_.srv.Get();
+    soft.src[2] = nullptr;
     if (FullPass(caster)) FullPass(soft);
 }
 
@@ -3085,11 +3090,11 @@ void D3D11Backend::TakeCascades(const SunCascades& c) {
 
 // Motion vectors
 
-// the scene's colour target: its draws write motion beside it until the scene's end, for TAA alone here
+// the scene's colour target: its draws write motion beside it until the scene's end, for TAA and MOTION BLUR
 void D3D11Backend::BeginMotion(const State& s, const MotionCamera& camera) {
     motion_.open = false;
     motion_.completed = false;
-    Target* rt = Taa() ? ColorTarget(s, 0, TargetHeight(s)) : nullptr;
+    Target* rt = Taa() || sr::Get().motion_blur ? ColorTarget(s, 0, TargetHeight(s)) : nullptr;
     if (!rt || !EnsureMotionTargets(rt->w, rt->h, rt->samples)) {
         motion_.has_last = false;
         return;
@@ -3128,10 +3133,14 @@ void D3D11Backend::BeginMotion(const State& s, const MotionCamera& camera) {
     motion_.width = rt->width;
     motion_.draws = 0;
     motion_.matched = 0;
-    jittered_ = true;
-    uint32_t i = taa_.jitters++ % kJitterPhases + 1;
-    jitter_[0] = Halton(i, 2) - 0.5f;
-    jitter_[1] = Halton(i, 3) - 0.5f;
+    jitter_[0] = 0;
+    jitter_[1] = 0;
+    jittered_ = Taa();
+    if (jittered_) {
+        uint32_t i = taa_.jitters++ % kJitterPhases + 1;
+        jitter_[0] = Halton(i, 2) - 0.5f;
+        jitter_[1] = Halton(i, 3) - 0.5f;
+    }
     after_jitter_[0] = 2 * jitter_[0] / rt->w;
     after_jitter_[1] = 2 * jitter_[1] / rt->h;
     motion_.open = true;
@@ -3237,15 +3246,15 @@ void D3D11Backend::BindMotion(const State& s, const DrawArgs& a, const ShaderInf
     uint64_t signature = Hash64(parts, sizeof(parts));
     auto reads = [&](uint32_t constant) { return vs.constants[constant / 128] >> (constant / 2 % 64) & 1; };
     bool placed = reads(kWorldViewProj) && reads(kWorldViewProj + 2);
-    float origin[4] = {};
+    double origin[4] = {};
     for (uint32_t r = 0; r < 4 && placed; r++) {
         float t = std::bit_cast<float>(Be32(s.consts + (kWorldViewProj + r) * 16 + 12));
-        for (uint32_t c = 0; c < 4; c++) origin[c] += t * motion_.inverse[r * 4 + c];
+        for (uint32_t c = 0; c < 4; c++) origin[c] += t * motion_.inverse[r][c];
     }
     placed = placed && std::isfinite(origin[3]) && origin[3] != 0;
     float pos[3];
     for (uint32_t i = 0; i < 3 && placed; i++) {
-        pos[i] = std::round(origin[i] / origin[3] * kPlaceSteps) / kPlaceSteps;
+        pos[i] = float(std::round(origin[i] / origin[3] * kPlaceSteps) / kPlaceSteps);
         placed = std::isfinite(pos[i]);
     }
     MotionHistory::Draw& now = motion_history_.Record(signature, placed ? pos : nullptr, vs.constants, s.consts);

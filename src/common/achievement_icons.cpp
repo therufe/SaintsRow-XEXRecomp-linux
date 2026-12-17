@@ -8,17 +8,16 @@
 #include <mutex>
 #include <vector>
 
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
 #ifdef _WIN32
-#ifndef WIN32_LEAN_AND_MEAN
-#define WIN32_LEAN_AND_MEAN
-#endif
 #include <windows.h>
 #include <wincodec.h>
 #include <wrl/client.h>
-using Microsoft::WRL::ComPtr;
 #else
 #include <windows.h>
 #include "linux/image.h"
@@ -29,6 +28,9 @@ using Microsoft::WRL::ComPtr;
 #include "xdk/hle.h"
 
 using namespace kernel;
+#ifdef _WIN32
+using Microsoft::WRL::ComPtr;
+#endif
 
 namespace {
 

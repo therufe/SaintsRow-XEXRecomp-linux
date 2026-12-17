@@ -16,7 +16,7 @@ This port was created using the [Xbox 360 XEX Recomp](https://github.com/TGP482/
 
 - The USA demo is supported too: put the demo disc's files inside the `demo` folder. 
 - Put your own songs in the `music` folder to play them from the in game MP3 player. Each folder inside it is a playlist.
-- Put mods in the `mods` folder, each in its own folder.
+- Put mods in the `mods` folder, each in its own folder. Loose files such as `.xtbl`, `.peg` or `.lua` are supported too, so they don't need to be packed into VPPs.
 
 ## Features
 
@@ -40,13 +40,18 @@ This port was created using the [Xbox 360 XEX Recomp](https://github.com/TGP482/
 - **Frame Generation** - Generates one, two or three frames between each two rendered ones (2X, 3X or 4X) with AMD FSR Frame Generation.
 - **Subpixel Morphological Antialiasing (SMAA)** - Enables SMAA to smooth jagged edges across the whole frame with a softer image. SMAA also smooths alpha-tested edges such as fences and foliage, and can be combined with MSAA.
 - **Anisotropic Filtering** - Forces the selected anisotropic filtering level on all textures.
-- **Shadow Resolution** - Sets the sun shadow resolution from 960x960 (default) up to 8192x8192.
-- **Draw Distance** - Increases how far objects and shadows are drawn and how far objects keep their full detail up to 8x.
+- **Shadow Resolution** - Sets the sun shadow resolution from 960x960 (default) up to 8192x8192 or turns all shadows off.
 - **Item Glow** - Enables or disables the glow on dropped cash and weapons.
 - **Depth of Field** - Enables or disables the depth of field effect in cutscenes.
 - **Motion Blur** - Enables or disables Saints Row 2 motion blur, which grows stronger when sprinting, falling and driving.
 - **HDR Rendering** - Enables or disables Saints Row 2 HDR rendering, which adds a soft glow and a warm colour grade.
 - **Shader Compilation** - Compiles the shaders and pipelines on the loading screens so gameplay never stutters, or asynchronously in the background.
+
+### Draw Distance
+- **Objects** - Increases how far buildings, lamp posts, street signs, fences and other objects are drawn up to 8x.
+- **Level of Detail** - Increases how far models keep their full detail up to 8x.
+- **Shadows** - Increases how far shadows are drawn up to 8x.
+- **World Culling** - Choose between Chunks, the game's own loading where the area you leave turns low detail or Streaming which keeps the nearest areas loaded and lowers their detail by distance.
 
 ### General
 - **Skip Intros** - Skips the intro movies.
@@ -109,10 +114,10 @@ As the host, you must port forward the following ports on your router so other p
 ## Building
 
 ### 1. Clone the Repository
-Clone this repository.
+Clone this repository using [Git](https://git-scm.com/).
 
 ### 2. Add the Required Game Files
-Place your ISO or extract it in the `assets` folder.
+Place your extracted game data files in the `assets` folder. `default.xex` must be there, with the game's folders beside it.
 
 ### 3. Install Dependencies
 Install Visual Studio 2022 with **Desktop development with C++**, **C++ Clang tools for Windows** and **C++ CMake tools for Windows** (`build.bat` offers to add the last two).

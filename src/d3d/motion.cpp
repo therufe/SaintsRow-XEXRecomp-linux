@@ -61,13 +61,17 @@ bool InvertMatrix(const double m[4][4], double out[4][4]) {
     return true;
 }
 
-bool InvertMatrix(const float m[16], float out[16]) {
+bool InvertMatrix(const float m[16], double out[4][4]) {
     double in[4][4];
-    double inverse[4][4];
     for (int r = 0; r < 4; r++) {
         for (int c = 0; c < 4; c++) in[r][c] = m[r * 4 + c];
     }
-    if (!InvertMatrix(in, inverse)) return false;
+    return InvertMatrix(in, out);
+}
+
+bool InvertMatrix(const float m[16], float out[16]) {
+    double inverse[4][4];
+    if (!InvertMatrix(m, inverse)) return false;
     for (int r = 0; r < 4; r++) {
         for (int c = 0; c < 4; c++) out[r * 4 + c] = float(inverse[r][c]);
     }
@@ -76,10 +80,32 @@ bool InvertMatrix(const float m[16], float out[16]) {
 
 void ClipMatrix(const MotionCamera& c, float out[16]) { Multiply(c.view, c.proj, out); }
 
+// in doubles: far from the world origin floats leave a still camera drifting pixels a frame
 bool Reprojection(const float now[16], const float last[16], float out[16]) {
-    float inv[16];
+    double inv[4][4];
     if (!InvertMatrix(now, inv)) return false;
-    Multiply(inv, last, out);
+    for (int r = 0; r < 4; r++) {
+        for (int c = 0; c < 4; c++) {
+            double v = 0;
+            for (int k = 0; k < 4; k++) v += inv[r][k] * last[k * 4 + c];
+            out[r * 4 + c] = float(v);
+        }
+    }
+    return true;
+}
+
+size_t MotionHistory::SpotHash::operator()(const Spot& s) const {
+    uint64_t h = s.signature;
+    for (uint32_t p : s.pos) h = (h ^ p) * 0x9E3779B97F4A7C15ull;
+    return size_t(h ^ h >> 32);
+}
+
+bool MotionHistory::SpotOf(uint64_t signature, const float (&pos)[3], Spot& out) {
+    out.signature = signature;
+    for (uint32_t i = 0; i < 3; i++) {
+        if (!std::isfinite(pos[i])) return false;
+        out.pos[i] = std::bit_cast<uint32_t>(pos[i] + 0.0f);  // -0 as +0, as Distance2 sees them
+    }
     return true;
 }
 
@@ -98,6 +124,7 @@ void MotionHistory::Begin() {
     if (f.by_signature.size() > kStaleSignatures * (f.draws.size() + 64)) f.by_signature.clear();
     f.draws.clear();
     f.blocks.clear();
+    f.at_spot.clear();
     f.frame++;
 }
 
@@ -125,14 +152,21 @@ MotionHistory::Draw* MotionHistory::Nearest(const Draw& now, const Chain& c, boo
     const uint8_t* mine = frames_[now_].blocks.data() + size_t(now.at) * kBlock;
     // a block every candidate shares adds the same to each gap, so only the ones they differ in are compared
     const uint64_t(&varying)[2] = c.varying;
+    // a signature never drawn twice in a frame can't take a sibling's place
+    bool lone = !c.multi && !frames_[now_].by_signature[now.signature].multi;
     Draw* best = nullptr;
     float best_gap = INFINITY;
-    for (uint32_t i = c.first; i != UINT32_MAX; i = last.draws[i].next) {
+    uint32_t i = c.first;
+    if (here) {
+        Spot spot;
+        auto at = SpotOf(now.signature, now.pos, spot) ? last.at_spot.find(spot) : last.at_spot.end();
+        if (at == last.at_spot.end()) return nullptr;
+        i = at->second.first;
+    }
+    for (; i != UINT32_MAX; i = here ? last.draws[i].next_here : last.draws[i].next) {
         Draw& d = last.draws[i];
         if (d.taken || !d.placed || d.read[0] != now.read[0] || d.read[1] != now.read[1]) continue;
         float distance = Distance2(d.pos, now.pos);
-        // a signature never drawn twice in a frame can't take a sibling's place
-        bool lone = !c.multi && !frames_[now_].by_signature[now.signature].multi;
         bool fits = here ? distance == 0 : (d.moving || lone) && distance <= kMatchRadius * kMatchRadius;
         if (!fits) continue;
         float gap = Gap(mine, last.blocks.data() + size_t(d.at) * kBlock, varying, best_gap);
@@ -208,9 +242,6 @@ MotionHistory::Draw& MotionHistory::Record(uint64_t signature, const float* pos,
         c.multi = true;
         MarkVarying(c, f.blocks.data() + size_t(f.draws[c.first].at) * kBlock, f.blocks.data() + size_t(d.at) * kBlock,
                     blocks);
-        for (uint32_t i = c.first; i != index && d.placed && !c.shared; i = f.draws[i].next) {
-            c.shared = Distance2(f.draws[i].pos, d.pos) == 0;
-        }
     } else {
         bool shared = c.shared;
         bool multi = c.multi;
@@ -219,6 +250,16 @@ MotionHistory::Draw& MotionHistory::Record(uint64_t signature, const float* pos,
         c.multi = multi;
     }
     c.last = index;
+    // an unplaced draw keeps a zero position, so one placed at the origin beside it is shared
+    Spot spot;
+    if (SpotOf(signature, d.pos, spot)) {
+        auto [at, added] = f.at_spot.try_emplace(spot, SpotDraws{index, index});
+        if (!added) {
+            f.draws[at->second.last].next_here = index;
+            at->second.last = index;
+            c.shared = c.shared || d.placed;
+        }
+    }
     f.draws.push_back(d);
     return f.draws.back();
 }

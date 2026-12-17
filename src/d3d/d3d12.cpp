@@ -766,8 +766,7 @@ public:
     void Adopt(Shader& s, const std::string& hlsl) override;
     bool MakeListed(const PipelineKey& recorded, D3D12_SHADER_BYTECODE vs, D3D12_SHADER_BYTECODE ps);
     void Draw(const State& s, const DrawArgs& a) override;
-    // motion matches each draw to last frame's in draw order
-    bool BatchesDraws() const override { return !ext_ && !cap_ && !open_queries_ && !ray_capture_ && !motion_.open; }
+    bool BatchesDraws() const override { return !ext_ && !cap_ && !open_queries_ && !ray_capture_; }
     void DrawBatch(size_t count, const DrawSource& get, const DrawFinish& finish) override;
     void Clear(const State& s, uint32_t flags, const float color[4], float z, uint32_t stencil,
                const Rect* rect) override;
@@ -946,6 +945,7 @@ private:
         bool half = false;    // into the top left quarter of its target
         bool stencil = false;  // kCloudHlsl's, drawn where the depth's stencil is 0, through kStencilDsv
         bool shadow = false;   // kShadowMaskHlsl's
+        ID3D12Resource* src_ms = nullptr;  // kShadowMaskHlsl's multisampled mask at t2
         D3D12_GPU_VIRTUAL_ADDRESS scene = 0;
     };
     void Occlusion(const State& s, const OcclusionArgs& a);
@@ -1150,7 +1150,7 @@ private:
     // the sun shadow cascades the sun map's receivers read, and their rows per frame in flight
     uint32_t cascade_count_ = 0;
     uint32_t cascade_bases_[kSunCascades] = {};
-    uint32_t sun_level_ = 0;  // the sun map run's, its target's resolution halved by it
+    uint32_t sun_level_ = 0;  // 1 for a sun map past the first, its edge held lower
     ComPtr<ID3D12Resource> cascade_rows_[kFrames];
     float* cascade_mapped_[kFrames] = {};
     OcclusionArgs clouds_args_;
@@ -1169,7 +1169,7 @@ private:
         uint32_t w = 0;
         uint32_t h = 0;
         uint32_t samples = 1;
-        float inverse[16] = {};  // this frame's title clip space back to the world
+        double inverse[4][4] = {};  // this frame's title clip space back to the world
         float last_clip[16] = {};
         bool has_last = false;
         float reproject[16] = {};
@@ -1179,6 +1179,18 @@ private:
     } motion_;
     MotionHistory motion_history_;
     MotionCamera motion_camera_;  // the open motion's
+    // a motion draw as BindMotion found it; a lane's slots are filled in draw order once its batch is done
+    struct MotionDraw {
+        uint64_t signature = 0;
+        float pos[3] = {};
+        bool placed = false;
+        uint64_t read[2] = {};
+        const uint8_t* consts = nullptr;
+        uint8_t* prev = nullptr;
+        uint8_t* flags = nullptr;  // its MotionConstants
+    };
+    MotionDraw FindMotionDraw(const State& s, const DrawArgs& a, const ShaderInfo& vs) const;
+    const MotionHistory::Draw* MatchMotion(const MotionDraw& m);
     // TAA: this frame's history and the last, at the scene's host size
     struct Taa {
         ComPtr<ID3D12Resource> history[2];
@@ -1395,6 +1407,7 @@ private:
         uint64_t upload_epoch = 1;
         ID3D12Resource* vertex_chunk = nullptr;  // the ring chunk the bound vertex view covers
         uint64_t draw_fences = 0;  // DrawArgs::fences of the last draw
+        std::vector<MotionDraw> motion;  // this batch's, for FillMotion
     };
     static thread_local Lane* t_lane_;  // a batch lane's, null on the render thread
     static std::vector<std::unique_ptr<Lane>> MakeLanes();
@@ -1408,6 +1421,7 @@ private:
     UploadChunks& LaneRing() const { return L().rings[frame_ % kFrames]; }
     void Rebind();
     void RecycleLanes();
+    void FillMotion(Lane& lane);
     void Prepare(const State& s);
     void PrepareTextures(const State& s, const ShaderInfo& info, ShaderStage stage, uint32_t slots);
     void RecordLane(Lane& lane, size_t first, size_t end, const DrawFinish& finish);
@@ -2406,10 +2420,10 @@ struct ListedCode {
     size_t dwords = 0;
 };
 
-// Direct3D 11 and Vulkan draw motion only with TAA, Vulkan also with FSR and frame generation
+// Direct3D 11 and Vulkan draw motion only with TAA or MOTION BLUR, Vulkan also with FSR and frame generation
 bool TargetMotion(ShaderTarget target) {
     bool spirv_motion = target == ShaderTarget::Spirv && (sr::Get().fsr || sr::Get().frame_generation);
-    return sr::Get().taa || spirv_motion;
+    return sr::Get().taa || sr::Get().motion_blur || spirv_motion;
 }
 
 // a recorded variant's options as target's draws ask for it; only Direct3D 12 binds samplers from the heap
@@ -2750,7 +2764,9 @@ uint64_t SpanHash(const void* data, size_t n, uint64_t seed) {
 template <class F>
 void EachSpan(const xenos::TextureFetch& t, const std::vector<xenos::Level>& levels, F f) {
     const xenos::FormatInfo& fi = xenos::Info(t.format);
+    uint32_t last = 0;
     for (const xenos::Level& l : levels) {
+        if (std::exchange(last, l.address) == l.address) continue;  // the packed tail is one tile
         uint64_t bytes = uint64_t(l.pitch_blocks) * l.rows_blocks * fi.bytes;
         uint64_t total = l.face_stride ? uint64_t(l.face_stride) * (t.depth - 1) + bytes : bytes;
         f(l.address, uint32_t(std::min<uint64_t>(total, UINT32_MAX - l.address)));
@@ -3490,17 +3506,14 @@ void D3D12Backend::FillDrawConstants(const State& s, const Bound& b, DrawConstan
         yo += float(SignedBits(wo, 16, 15));
     }
     // Direct3D 9 pixel centres sit on whole coordinates: positions move half a host pixel, so an edge through a title
-    // pixel centre covers that whole title pixel. Screen passes read their inputs the rest of the way back to copy
-    // pixel exact; depth or stencil tested draws read them where they cover, the way a shadow mask they look up was
-    // drawn
+    // pixel centre covers that whole title pixel
     bool whole_centres = !Bits(s.Reg(kPaSuVtxCntl), 0, 1);
     if (whole_centres) {
         xo += 0.5f / b.scale;
         yo += 0.5f / b.scale;
     }
     c = {};
-    bool tested = Bits(s.Reg(kRbDepthControl), 0, 2) != 0;
-    if (whole_centres && !tested) c.input_shift = (b.scale - 1) / 2;
+    c.input_shift = InputShift(s, b.scale);
     c.ndc_scale[0] = xs * 2 / w;
     c.ndc_scale[1] = -ys * 2 / h;
     c.ndc_scale[2] = zs;
@@ -4072,6 +4085,7 @@ void D3D12Backend::DrawBatch(size_t count, const DrawSource& get, const DrawFini
     lane_pool_.Run(lanes, [&](size_t i) {
         RecordLane(*lanes_[i + 1], i * count / lanes, (i + 1) * count / lanes, finish);
     });
+    for (size_t i = 0; i < lanes; i++) FillMotion(*lanes_[i + 1]);
     // the render thread's list so far runs first, then each lane's share in draw order
     ID3D12CommandList* lists[kLanes] = {};
     L().cl->Close();
@@ -4432,8 +4446,9 @@ void D3D12Backend::ShadowMask(const State& s, const OcclusionArgs& a) {
     uint32_t height = TargetHeight(s);
     Target* rt = ColorTarget(s, 0, height);
     Target* ds = DepthTarget(s, height);
-    if (!rt || !ds || rt->w != ds->w || rt->h != ds->h || rt->samples != 1) return;
+    if (!rt || !ds || rt->w != ds->w || rt->h != ds->h || rt->samples != ds->samples) return;
     if (!EnsureShadowMaskTarget(rt->w, rt->h)) return;
+    bool ms = rt->samples > 1;
     ApplySpanClear(*rt);
     ApplySpanClear(*ds);
     Bound b{TargetWidth(s), height, rt->scale};
@@ -4447,9 +4462,10 @@ void D3D12Backend::ShadowMask(const State& s, const OcclusionArgs& a) {
     c[17] = filter == sr::kFilterPcss ? 1.0f : 0.0f;
     CloudView view = CloudViewAt(a.method);
     std::memcpy(c + kCloudConstantsAt, &view, sizeof(view));
-    AoPass caster{.entry = "mask_caster", .rtv = Rtv(kShadowMaskRtv), .src = rt->res.Get(),
-                  .src_format = ReadFormat(*rt), .shadow = true};
-    AoPass soft{.entry = "mask_soft", .out = rt->fmt, .rtv = Rtv(rt->view), .src = shadow_mask_.Get(), .shadow = true};
+    AoPass caster{.entry = "mask_caster", .rtv = Rtv(kShadowMaskRtv), .src = ms ? nullptr : rt->res.Get(),
+                  .src_format = ReadFormat(*rt), .shadow = true, .src_ms = ms ? rt->res.Get() : nullptr};
+    AoPass soft{.entry = "mask_soft", .out = rt->fmt, .samples = rt->samples, .rtv = Rtv(rt->view),
+                .src = shadow_mask_.Get(), .shadow = true};
     Transition(ds->res.Get(), ds->state, D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE);
     Transition(rt->res.Get(), rt->state, D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE);
     Transition(shadow_mask_.Get(), shadow_mask_state_, D3D12_RESOURCE_STATE_RENDER_TARGET);
@@ -4593,6 +4609,7 @@ bool D3D12Backend::OcclusionPass(const AoPass& p, Target& depth, float c[kAoCons
     dev_->CreateShaderResourceView(depth.res.Get(), &v, ViewCpu(views));
     ShaderView(p.src, p.src_format, views + 1);
     uint32_t used = 2;
+    if (p.src_ms) TargetView(p.src_ms, p.src_format, depth.samples, views + used++);
     if (p.clouds) {
         v.Format = kSkyMaskFormat;
         dev_->CreateShaderResourceView(sky_mask_.Get(), &v, ViewCpu(views + used++));
@@ -5342,8 +5359,8 @@ bool D3D12Backend::MotionVariants(const State& s, ShaderOptions vs_opt, ShaderOp
     return true;
 }
 
-// the draw's vertex constants last frame when a draw of the same signature and object matches, else none
-void D3D12Backend::BindMotion(const State& s, const DrawArgs& a, const ShaderInfo& vs) {
+// a draw's signature, object position and the vertex constants its shader reads
+D3D12Backend::MotionDraw D3D12Backend::FindMotionDraw(const State& s, const DrawArgs& a, const ShaderInfo& vs) const {
     // c4 to c7: the world view projection's rows, whose translation column is the object's origin in clip space
     constexpr uint32_t kWorldViewProj = 4;
     constexpr float kPlaceSteps = 16;  // a position's grid, so a still object's comes back the same each frame
@@ -5355,37 +5372,81 @@ void D3D12Backend::BindMotion(const State& s, const DrawArgs& a, const ShaderInf
     }
     const uint64_t parts[6] = {uint64_t(uintptr_t(s.vs)), uint64_t(uintptr_t(a.indices)),
                                uint64_t(a.count) << 32 | a.start, uint64_t(uint32_t(a.base_vertex)), stream, first};
-    uint64_t signature = Hash64(parts, sizeof(parts));
+    MotionDraw m;
+    m.signature = Hash64(parts, sizeof(parts));
+    m.read[0] = vs.constants[0];
+    m.read[1] = vs.constants[1];
+    m.consts = s.consts;
     auto reads = [&](uint32_t constant) { return vs.constants[constant / 128] >> (constant / 2 % 64) & 1; };
     bool placed = reads(kWorldViewProj) && reads(kWorldViewProj + 2);
-    float origin[4] = {};
+    double origin[4] = {};
     for (uint32_t r = 0; r < 4 && placed; r++) {
         float t = std::bit_cast<float>(Be32(s.consts + (kWorldViewProj + r) * 16 + 12));
-        for (uint32_t c = 0; c < 4; c++) origin[c] += t * motion_.inverse[r * 4 + c];
+        for (uint32_t c = 0; c < 4; c++) origin[c] += t * motion_.inverse[r][c];
     }
     placed = placed && std::isfinite(origin[3]) && origin[3] != 0;
-    float pos[3];
     for (uint32_t i = 0; i < 3 && placed; i++) {
-        pos[i] = std::round(origin[i] / origin[3] * kPlaceSteps) / kPlaceSteps;
-        placed = std::isfinite(pos[i]);
+        m.pos[i] = float(std::round(origin[i] / origin[3] * kPlaceSteps) / kPlaceSteps);
+        placed = std::isfinite(m.pos[i]);
     }
-    MotionHistory::Draw& now = motion_history_.Record(signature, placed ? pos : nullptr, vs.constants, s.consts);
+    m.placed = placed;
+    return m;
+}
+
+// last frame's draw of the same signature and object, null when none; in draw order
+const MotionHistory::Draw* D3D12Backend::MatchMotion(const MotionDraw& m) {
+    MotionHistory::Draw& now = motion_history_.Record(m.signature, m.placed ? m.pos : nullptr, m.read, m.consts);
     const MotionHistory::Draw* last = motion_history_.Match(now);
-    D3D12_GPU_VIRTUAL_ADDRESS consts = L().const_gpu[kRootVsConsts];
+    motion_.draws++;
     if (last) {
-        Alloc up = Upload(kConstBytes, kCbAlign);
-        motion_history_.Copy(*last, up.cpu);
-        consts = up.gpu;
         motion_.matched++;
     } else if (cap_) {
-        std::fprintf(cap_, "     motion %s: no match, left to the depth's reprojection\n", placed ? "placed" : "unplaced");
+        const char* kind = m.placed ? "placed" : "unplaced";
+        std::fprintf(cap_, "     motion %s: no match, left to the depth's reprojection\n", kind);
     }
-    motion_.draws++;
+    return last;
+}
+
+// the draw's vertex constants last frame when one matches, else none. A lane binds slots FillMotion fills later
+void D3D12Backend::BindMotion(const State& s, const DrawArgs& a, const ShaderInfo& vs) {
+    MotionDraw m = FindMotionDraw(s, a, vs);
+    D3D12_GPU_VIRTUAL_ADDRESS consts = L().const_gpu[kRootVsConsts];
+    D3D12_GPU_VIRTUAL_ADDRESS mc = motion_.consts[0];
+    if (OnRenderThread()) {
+        const MotionHistory::Draw* last = MatchMotion(m);
+        if (last) {
+            Alloc up = Upload(kConstBytes, kCbAlign);
+            motion_history_.Copy(*last, up.cpu);
+            consts = up.gpu;
+            mc = motion_.consts[1];
+        }
+    } else {
+        Alloc prev = Upload(kConstBytes, kCbAlign);
+        Alloc flags = Upload(sizeof(MotionConstants), kCbAlign);
+        m.prev = prev.cpu;
+        m.flags = flags.cpu;
+        L().motion.push_back(m);
+        consts = prev.gpu;
+        mc = flags.gpu;
+    }
     if (Latch(L().binds.roots[kRootPrevConsts], consts)) {
         L().cl->SetGraphicsRootConstantBufferView(kRootPrevConsts, consts);
     }
-    D3D12_GPU_VIRTUAL_ADDRESS mc = motion_.consts[last ? 1 : 0];
     if (Latch(L().binds.roots[kRootMotion], mc)) L().cl->SetGraphicsRootConstantBufferView(kRootMotion, mc);
+}
+
+// a lane's motion draws matched in draw order, their slots filled before its list runs
+void D3D12Backend::FillMotion(Lane& lane) {
+    MotionConstants c{};
+    std::memcpy(c.reproject, motion_.reproject, sizeof(c.reproject));
+    for (const MotionDraw& m : lane.motion) {
+        const MotionHistory::Draw* last = MatchMotion(m);
+        // unmatched, prev 0 leaves the previous constants unread
+        if (last) motion_history_.Copy(*last, m.prev);
+        c.prev = last ? 1 : 0;
+        std::memcpy(m.flags, &c, sizeof(c));
+    }
+    lane.motion.clear();
 }
 
 void D3D12Backend::TargetView(ID3D12Resource* res, DXGI_FORMAT fmt, uint32_t samples, uint32_t slot) {

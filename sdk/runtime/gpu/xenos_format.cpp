@@ -122,17 +122,16 @@ FormatInfo MakeInfo(TexFormat f) {
         case F::k_24_8: return {1, 4, DXGI_FORMAT_R32_FLOAT, kNone, 1, 4, Convert::kDepth24};
         case F::k_24_8_FLOAT: return {1, 4, DXGI_FORMAT_R32_FLOAT, kNone, 1, 4, Convert::kDepth24Float};
         case F::k_16:
-        case F::k_16_EXPAND:
         case F::k_16_INTERLACED:
             return Plain(2, DXGI_FORMAT_R16_UNORM, DXGI_FORMAT_R16_SNORM);
-        case F::k_16_16:
-        case F::k_16_16_EXPAND:
-            return Plain(4, DXGI_FORMAT_R16G16_UNORM, DXGI_FORMAT_R16G16_SNORM);
-        case F::k_16_16_16_16:
-        case F::k_16_16_16_16_EXPAND:
-            return Plain(8, DXGI_FORMAT_R16G16B16A16_UNORM, DXGI_FORMAT_R16G16B16A16_SNORM);
+        case F::k_16_16: return Plain(4, DXGI_FORMAT_R16G16_UNORM, DXGI_FORMAT_R16G16_SNORM);
+        case F::k_16_16_16_16: return Plain(8, DXGI_FORMAT_R16G16B16A16_UNORM, DXGI_FORMAT_R16G16B16A16_SNORM);
+        // the _EXPAND formats are halves too, read as floats (D3D resolves to them as the float formats)
+        case F::k_16_EXPAND:
         case F::k_16_FLOAT: return Plain(2, DXGI_FORMAT_R16_FLOAT);
+        case F::k_16_16_EXPAND:
         case F::k_16_16_FLOAT: return Plain(4, DXGI_FORMAT_R16G16_FLOAT);
+        case F::k_16_16_16_16_EXPAND:
         case F::k_16_16_16_16_FLOAT: return Plain(8, DXGI_FORMAT_R16G16B16A16_FLOAT);
         case F::k_32: return Plain(4, DXGI_FORMAT_R32_UINT);
         case F::k_32_32: return Plain(8, DXGI_FORMAT_R32G32_UINT);
@@ -199,6 +198,19 @@ uint32_t TiledOffset2D(uint32_t x, uint32_t y, uint32_t pitch, uint32_t log2_byt
     return bytes >> log2_bytes;
 }
 
+// the console's 3D tiling: 32 block macro tiles over 16 rows by 4 slices, the bank flipped every 8 rows and 4 slices
+uint32_t TiledOffset3D(uint32_t x, uint32_t y, uint32_t z, uint32_t pitch, uint32_t height, uint32_t log2_bytes) {
+    uint32_t slab = (z >> 2) * (height >> 4) + (y >> 4);
+    uint32_t macro = (slab * (pitch >> 5) + (x >> 5)) << (log2_bytes + 7);
+    uint32_t micro = ((x & 7) + ((y & 6) << 2) + ((z & 3) << 5)) << log2_bytes;
+    uint32_t offset = macro + micro;
+    uint32_t flip = ((y >> 3) ^ (z >> 2)) & 1;
+    uint32_t lane = ((x >> 3) + (flip << 1)) & 3;
+    uint32_t bytes = (offset & 15) + ((offset & 16) << 1) + ((offset & 224) << 3) + ((offset & ~255u) << 4);
+    bytes += ((y & 1) << 4) + (lane << 6) + (flip << 11);
+    return bytes >> log2_bytes;
+}
+
 namespace {
 
 constexpr uint32_t kTileBlocks = 32;
@@ -235,32 +247,60 @@ Level MakeLevel(const TextureFetch& t, const FormatInfo& fi, uint32_t w, uint32_
     return l;
 }
 
+// the packed tail's first three levels sit 16, 8 then 4 texels in on the short side, the rest on the long side at a
+// half of its length, a quarter and so on
+void PlaceInTail(Level& l, const FormatInfo& fi, bool wide, uint32_t length, uint32_t index) {
+    bool on_long_side = index > 2;
+    uint32_t texels = on_long_side ? length >> (index - 2) : kPackedTexels >> index;
+    uint32_t offset = texels / fi.block;
+    bool across = on_long_side == wide;
+    l.x = across ? offset : 0;
+    l.y = across ? 0 : offset;
+}
+
 }  // namespace
 
 std::vector<Level> Levels(const TextureFetch& t) {
     const FormatInfo& fi = Info(t.format);
+    uint32_t w2 = NextPow2(t.width);
+    uint32_t h2 = NextPow2(t.height);
+    bool wide = w2 > h2;
+    uint32_t in_tail = 0;  // levels placed there so far
+    uint32_t tail_length = std::max(w2, h2);  // its first level's long side
     std::vector<Level> levels;
     uint32_t pitch = t.pitch ? t.pitch : t.width;
     Level base = MakeLevel(t, fi, t.width, t.height, pitch, t.height, t.base);
-    // a level 0 this small sits in the packed tail, 16 texels down when wider than tall, else across
-    if (t.packed_mips && std::min(NextPow2(t.width), NextPow2(t.height)) <= kPackedTexels) {
-        uint32_t offset = kPackedTexels / fi.block;
-        if (NextPow2(t.width) > NextPow2(t.height)) base.y = offset;
-        else base.x = offset;
+    if (t.packed_mips && std::min(w2, h2) <= kPackedTexels) {
+        PlaceInTail(base, fi, wide, tail_length, in_tail++);
         if (!t.tiled) base.rows_blocks += base.y;
     }
     levels.push_back(base);
-    if (!t.mip_base || !t.mip_max) return levels;
+    // a level 0 in the tail has its mips beside it, with no address of their own
+    uint32_t address = !t.mip_base && in_tail ? t.base : t.mip_base;
+    if (!address) return levels;
     uint32_t faces = t.dimension == Dimension::Cube ? t.depth : 1;
-    uint32_t w2 = NextPow2(t.width);
-    uint32_t h2 = NextPow2(t.height);
-    uint32_t address = t.mip_base;
-    for (uint32_t l = 1; l <= t.mip_max; l++) {
+    uint32_t last = std::min(t.mip_max, Log2(std::max(t.width, t.height)));
+    for (uint32_t l = 1; l <= last; l++) {
         uint32_t sw = std::max(1u, w2 >> l);
         uint32_t sh = std::max(1u, h2 >> l);
-        if (t.packed_mips && std::min(sw, sh) <= kPackedTexels) break;
-        Level level = MakeLevel(t, fi, std::max(1u, t.width >> l), std::max(1u, t.height >> l), sw, sh, address);
-        address += level.face_stride * faces;
+        bool packed = t.packed_mips && std::min(sw, sh) <= kPackedTexels;
+        if (packed && t.dimension == Dimension::D3) break;
+        uint32_t w = std::max(1u, t.width >> l);
+        uint32_t h = std::max(1u, t.height >> l);
+        Level level = MakeLevel(t, fi, w, h, sw, sh, address);
+        if (in_tail) {
+            level = levels.back();  // the same tile
+            level.width = w;
+            level.height = h;
+            level.address = address;
+        }
+        if (packed) {
+            if (!in_tail) tail_length = std::max(sw, sh);
+            PlaceInTail(level, fi, wide, tail_length, in_tail++);
+            if (!t.tiled && in_tail == 1) level.rows_blocks += level.y;
+        } else {
+            address += level.face_stride * faces;
+        }
         levels.push_back(level);
     }
     return levels;
@@ -354,18 +394,23 @@ void ExpandDxt3a(const uint8_t* in, uint8_t* out, uint32_t row_pitch) {
     for (uint32_t i = 0; i < 16; i++) out[(i / 4) * row_pitch + i % 4] = uint8_t((in[i / 2] >> (i % 2 * 4) & 15) * 17);
 }
 
-const uint8_t* BlockAt(const uint8_t* src, const Level& l, const FormatInfo& fi, bool tiled, uint32_t bx,
-                       uint32_t by) {
+// z: the slice of a tiled volume, whose slices interleave from the level's address
+const uint8_t* BlockAt(const uint8_t* src, const Level& l, const FormatInfo& fi, const TextureFetch& t, uint32_t bx,
+                       uint32_t by, uint32_t z) {
     bx += l.x;
     by += l.y;
     uint32_t index = by * l.pitch_blocks + bx;
-    if (tiled) index = TiledOffset2D(bx, by, l.pitch_blocks, Log2(fi.bytes));
+    if (t.tiled && t.dimension == Dimension::D3) {
+        index = TiledOffset3D(bx, by, z, l.pitch_blocks, l.rows_blocks, Log2(fi.bytes));
+    } else if (t.tiled) {
+        index = TiledOffset2D(bx, by, l.pitch_blocks, Log2(fi.bytes));
+    }
     return src + size_t(index) * fi.bytes;
 }
 
 // the tiling keeps 16 bytes of a row together, up to 8 blocks, so blocks kept as they are copy a run at a time
 void CopyLevel(const uint8_t* src, const TextureFetch& t, const Level& l, const FormatInfo& fi, uint32_t bw,
-               uint32_t bh, uint8_t* out, uint32_t row_pitch) {
+               uint32_t bh, uint32_t z, uint8_t* out, uint32_t row_pitch) {
     uint32_t run = bw;
     if (t.tiled) run = l.x % 8 ? 1 : std::min(8u, 16u >> Log2(fi.bytes));
     // texels holding whole swap units swap a row at once
@@ -376,7 +421,7 @@ void CopyLevel(const uint8_t* src, const TextureFetch& t, const Level& l, const 
         for (uint32_t bx = 0; bx < bw; bx += run) {
             uint32_t n = std::min(run, bw - bx);
             uint8_t* o = row + size_t(bx) * fi.bytes;
-            std::memcpy(o, BlockAt(src, l, fi, t.tiled, bx, by), size_t(n) * fi.bytes);
+            std::memcpy(o, BlockAt(src, l, fi, t, bx, by, z), size_t(n) * fi.bytes);
             if (span) continue;
             for (uint32_t k = 0; k < n; k++) SwapEndian(o + size_t(k) * fi.bytes, fi.bytes, t.endian);
         }
@@ -394,15 +439,18 @@ void LoadLevel(const uint8_t* guest, const TextureFetch& t, const Level& l, uint
     uint32_t expand = fi.block / fi.host_block;  // host elements across one guest block
     row_pitch = bw * expand * fi.host_bytes;
     out.assign(size_t(row_pitch) * bh * expand, 0);
-    const uint8_t* src = guest + l.address + size_t(slice) * l.face_stride;
+    const uint8_t* src = guest + l.address;
+    uint32_t z = 0;
+    if (t.tiled && t.dimension == Dimension::D3) z = slice;
+    else src += size_t(slice) * l.face_stride;
     if (fi.convert == Convert::None && expand == 1 && fi.host_bytes == fi.bytes) {
-        CopyLevel(src, t, l, fi, bw, bh, out.data(), row_pitch);
+        CopyLevel(src, t, l, fi, bw, bh, z, out.data(), row_pitch);
         return;
     }
     uint8_t block[16];
     for (uint32_t by = 0; by < bh; by++) {
         for (uint32_t bx = 0; bx < bw; bx++) {
-            std::memcpy(block, BlockAt(src, l, fi, t.tiled, bx, by), fi.bytes);
+            std::memcpy(block, BlockAt(src, l, fi, t, bx, by, z), fi.bytes);
             SwapEndian(block, fi.bytes, t.endian);
             uint8_t* o = out.data() + size_t(by) * expand * row_pitch + size_t(bx) * expand * fi.host_bytes;
             if (fi.convert == Convert::kCtx1) ExpandCtx1(block, o, row_pitch);

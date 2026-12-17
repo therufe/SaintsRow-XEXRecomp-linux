@@ -31,6 +31,27 @@ Camera_DrawnFov                      = 0x820FC0E0
 Camera_FollowsVehicle                = 0x820FFB68
 Camera_Pitch                         = 0x820FFEF0
 Camera_Yaw                           = 0x82100350
+City_CastsShadow                     = 0  # the lights take every object they reach
+City_QueueObject                     = 0x8254CB30  # draws it at once, the demo has no call that queues
+View_Prepare                         = 0  # the demo keeps its own occlusion
+Occluder_Shaft                       = 0
+Occluders_Miss                       = 0
+City_FindChunks                      = 0  # the demo keeps its own chunk loading
+City_FreePool                        = 0
+City_ShowChunks                      = 0
+City_Stream                          = 0
+City_Unload                          = 0
+Render_Wait                          = 0
+City_SwapDetail                      = 0
+Shape_Holds                          = 0
+Tree_MakeShape                       = 0
+Tree_MakeBody                        = 0
+Physics_EndBatch                     = 0
+Physics_FreeBody                     = 0
+Physics_FreeShape                    = 0
+VertexBuffer_Free                    = 0
+IndexBuffer_Free                     = 0
+TriggerSlot_Construct                = 0
 Clock_Advance                        = 0x821DC588
 Combo_DrawElement                    = 0x821CCB08
 Combo_Update                         = 0  # its combo input differs
@@ -108,6 +129,8 @@ Draw_Line                            = 0x825D78F8
 Draw_Rect                            = 0x825D7738
 Draw_SetColour                       = 0x825D6A40
 File_Find                            = 0  
+Strings_AllocText                    = 0
+Strings_AllocBuckets                 = 0
 Frame_Build                          = 0x82177348
 Frame_Limit                          = 0x825CE698
 Game_Frame                           = 0x821758E0
@@ -274,7 +297,36 @@ CameraRows = 0x82748180
 CarShadowDist = 0x82745658
 CharShadowDist = 0x8274565C
 ChoiceVtable = 0x82062ED8
+CityJobs = 0x837605E8
+ChunkLoadState = 0
+ChunkPool0 = 0
+ChunkPool1 = 0
+City = 0
+ChunksById = 0
+CityLoads = 0
+CityAsked = 0
+CityAskedCount = 0
+CityCell = 0
+CityCellOwnIds = 0
+CityMissionStandIns = 0
+CityMissionSwap = 0
+CityPvs = 0
+CityPvsChunk = 0
+CityVariant = 0
+CityYacht = 0
+IndexBuffers = 0
+Multiplayer = 0
+PhysicsBatch = 0
+PhysicsBatchActive = 0
+PhysicsBatchCount = 0
+TreeModels = 0
+VertexBuffers = 0
+ViewOccluders = 0
+ShownSides = 0
 CityShadowDist = 0x82745660
+ChunkCount = 0x829471A0
+ChunkDrawn = 0x829497C0
+Chunks = 0x829471B0
 ComboBitmaps = 0x82744EB0
 ComboGestures = 0
 ComboElements = 0x82744B18
@@ -367,6 +419,7 @@ RadialSlot = 0x83761310
 RadialSlotLocked = 0x8273EEA8
 RadialSlots = 0x82F50C40
 RadialVehicle = 0x83761315
+RenderItems = 0x8274C6FC
 RecordFrame = 0  # no recorder pools
 RenderJobs = 0x83760C30
 Screen = 0x82776510
@@ -374,11 +427,12 @@ ScreenCopies = 0x843507E0
 SelectSound = 0x8273F1C8
 ShadowFrustumDistances = 0  # no frustum split by distance
 ShadowJobInstances = 0  # no light shadow jobs
+ShadowMode = 0x82745704
 ShadowCasters = 0  # no sun shadow cascades
 ShadowCasterCount = 0
 SunLightDir = 0
 SunCamera = 0
-SunDepthRange = 0
+SunDepthBias = 0
 SunMapTexture = 0
 SkyLight = 0x83863CE0
 SpareRecorders = 0  # no recorder pools
@@ -421,6 +475,9 @@ Camera_Flags = 0x1CC
 Camera_EasingBehind = 0x20  # its flags sit two bits lower
 Camera_EasedBehind = 0x10
 Camera_Mode = 0x9EC  # Camera_Pitch reads it off 82748B18 +4
+Camera_Shots = 0x71C  # (820FC3DC)
+Context_Frustum = 0x13F4  # (8211AA88)
+Frustum_Planes = 0xA0  # (82435570)
 
 [[hook]]  # Menu_DrawList's row loop, a row on screen (src/common/menu_mouse.cpp)
 at = 0x8226222C
@@ -454,6 +511,10 @@ call = "SprintShakeCamera"
 [[hook]]  # Frame_Build, the same place, once a game frame
 at = 0x82177684
 call = "MotionBlurFrame"
+
+[[hook]]  # Frame_Build (82177348), the render thread idle
+at = 0x8217768C
+call = "ShadowsOff"
 
 [[hook]]  # an explosion hitting a human, once it knocked r31 into a ragdoll
 at = 0x823F2EBC
@@ -494,6 +555,20 @@ regs = ["f31"]
 at = 0x8220E7C4
 call = "ItemLodDepth"
 regs = ["f0"]
+
+[[hook]]  # 824AC310 before its walk over the trees, f29 the default squared draw distance
+at = 0x824AC438
+call = "FindFarTrees"
+regs = ["f29"]
+
+[[hook]]  # 824AC310 before a tree's distance compare, the distance kept for its job
+at = 0x824AC524
+call = "TreeDistance"
+regs = ["f0", "f31", "r29"]
+
+[[hook]]  # 8254D5A8 queued the camera cell's baked objects, before it sends the last batch
+at = 0x8254D880
+call = "QueueFarObjects"
 
 [[hook]]  # 8242DF08 once r27 holds the whole animation ticks of f31 the frame time
 at = 0x8242DFB8

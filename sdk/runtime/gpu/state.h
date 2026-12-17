@@ -33,6 +33,8 @@ enum : uint32_t {
     kPaSuScModeCntl = 0x2205,
     kPaClVteCntl = 0x2206,
     kRbBlendControl1 = 0x2209,  // then 2 and 3
+    kPaSuPointSize = 0x2280,
+    kPaSuPointMinmax = 0x2281,
     kPaSuVtxCntl = 0x2302,
     kPaSuPolyOffsetFrontScale = 0x2380,  // then front offset, back scale, back offset
     kRegCount = 0x400,
@@ -126,8 +128,12 @@ struct ResolveArgs {
     int32_t dst_y = 0;
     uint32_t dst_faces = 1;  // 6 for a cube, whose faces all resolve to its address
     uint32_t dst_face = 0;
+    uint32_t dst_levels = 1;  // the texture's mip levels
+    uint32_t dst_level = 0;
     bool swap = false;   // red and blue exchanged on the way
     int32_t exp_bias = 0;  // colour scaled by 2 to this power on the way
+    uint32_t dst_number = 0;  // RB_COPY_DEST_INFO number: 0 unorm, 1 snorm, 2 uint, 3 sint, 7 float
+    int32_t dst_exp_adjust = 0;  // the destination fetch's, integer texels read times 2 to it
     uint32_t clear = 0;  // kClear* after the copy
     float clear_color[4] = {};
     float clear_z = 1;

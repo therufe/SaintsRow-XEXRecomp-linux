@@ -140,6 +140,7 @@ void SwapEndian(uint8_t* p, size_t n, Endian e);
 
 // element index of block (x, y) of a tiled 2D surface pitch blocks wide, blocks of 1 << log2_bytes bytes
 uint32_t TiledOffset2D(uint32_t x, uint32_t y, uint32_t pitch, uint32_t log2_bytes);
+uint32_t TiledOffset3D(uint32_t x, uint32_t y, uint32_t z, uint32_t pitch, uint32_t height, uint32_t log2_bytes);
 
 // a stored level: its size in texels and blocks, and where it starts
 struct Level {
@@ -149,11 +150,11 @@ struct Level {
     uint32_t rows_blocks;   // rows in memory
     uint32_t address;
     uint32_t face_stride;  // bytes from one cube face or slice to the next
-    uint32_t x = 0;  // blocks in from the address, for a level 0 stored in the packed mip tail
+    uint32_t x = 0;  // blocks in from the address, for a level in the packed mip tail
     uint32_t y = 0;
 };
 
-// level 0 and the mips before the packed tail; the tail is left to the levels above it (MaxLOD stops there)
+// level 0 and its mips, the packed tail's included
 std::vector<Level> Levels(const TextureFetch& t);
 
 // one face or slice of a level as host rows: untiled, byte order fixed, converted; row_pitch is its row size
